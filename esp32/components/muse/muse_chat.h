@@ -228,6 +228,19 @@ size_t muse_chat_mp3_selftest(int16_t **pcm);
 size_t muse_chat_mp3_decode(const uint8_t *mp3, size_t len, size_t max_frames, int16_t **pcm, bool *truncated,
                             int64_t deadline_us);
 
+/* A streaming MP3 decoder for a file read in pieces (sd.play): the decoder and
+ * resampler state carry across calls, so segment boundaries neither drop nor
+ * repeat a frame. Feed each piece with final=false until the last one; the
+ * decoder holds back a trailing partial frame (reported through *consumed:
+ * keep the unconsumed tail and prepend it to the next piece). At most
+ * max_frames 16 kHz mono samples per call; *pcm NULL is out of memory, else
+ * the caller frees it. Blocks. */
+typedef struct muse_mp3_stream muse_mp3_stream_t;
+muse_mp3_stream_t *muse_chat_mp3_stream_new(void);
+void muse_chat_mp3_stream_free(muse_mp3_stream_t *stream);
+size_t muse_chat_mp3_stream_decode(muse_mp3_stream_t *stream, const uint8_t *mp3, size_t len, bool final,
+                                   size_t max_frames, int16_t **pcm, size_t *consumed);
+
 /*
  * As muse_chat_turn_audio, for a note recorded before the turn began: takes
  * what fits of it, waiting up to wait_ms for room if not all of it does, and

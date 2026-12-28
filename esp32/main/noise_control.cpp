@@ -2078,7 +2078,7 @@ extern "C" const char muse_device_guide_md[];
     return param;
 }
 
-#if CONFIG_MUSE_BOARD_WXM_WG1200 || CONFIG_MUSE_STACKCHAN_COMMANDS
+#if CONFIG_MUSE_BOARD_WXM_WG1200 || CONFIG_MUSE_STACKCHAN_COMMANDS || CONFIG_MUSE_S3LCD35_SDCARD
 static cJSON *int_param(const char *description) {
     cJSON *param = cJSON_CreateObject();
     cJSON_AddStringToObject(param, "type", "integer");
@@ -2567,7 +2567,7 @@ static char *build_register_json(void) {
                 nullptr, nullptr);
 #endif
 
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA || CONFIG_MUSE_S3LCD35_CAMERA
     add_command(commands, "camera.capture",
 #if CONFIG_MUSE_WATCHER_CAMERA
                 "Capture one still JPEG frame from the SenseCAP Watcher camera. "
@@ -2576,12 +2576,113 @@ static char *build_register_json(void) {
 #else
                 "Capture one still JPEG frame from the device camera. "
 #endif
-                "The frame is returned as base64 only when this command is explicitly invoked.",
-                nullptr, nullptr);
+                "The frame is returned as base64 only when this command is explicitly invoked."
+#if CONFIG_MUSE_S3LCD35_SDCARD
+                " Optional save_path also writes the JPEG to that TF card path;"
+                " return_image=false saves only and omits data_base64.",
+                nullptr,
+                [] {
+                    cJSON *o = cJSON_CreateObject();
+                    cJSON_AddItemToObject(o, "save_path",
+                        string_param("TF card path relative to card root, e.g. photos/a.jpg"));
+                    cJSON *ri = cJSON_CreateObject();
+                    cJSON_AddStringToObject(ri, "type", "boolean");
+                    cJSON_AddStringToObject(ri, "description",
+                        "false: save to save_path only, no data_base64 (default true)");
+                    cJSON_AddItemToObject(o, "return_image", ri);
+                    return o;
+                }()
+#else
+                ,
+                nullptr, nullptr
+#endif
+                );
     cJSON_AddNumberToObject(
         cJSON_GetObjectItem(commands, "camera.capture"), "timeout_ms", 30000);
 #endif
 
+    {
+        cJSON *switch_required = cJSON_CreateObject();
+        cJSON_AddItemToObject(switch_required, "session_id",
+                              string_param("chat UUID, or empty string for the main chat"));
+        add_command(commands, "chat.switch",
+                    "Move this device's voice turns to another Muse chat by its session_id "
+                    "(empty string for the main chat). Use when the person asks by voice to "
+                    "switch chats.",
+                    switch_required, nullptr);
+    }
+    {
+        cJSON *push_required = cJSON_CreateObject();
+        cJSON_AddItemToObject(push_required, "text",
+                              string_param("text to insert at the top of the History page"));
+        add_command(commands, "history.push",
+                    "Insert text at the top of this device's recent-reply History "
+                    "(Settings > History). Use after boot to leave a summary of "
+                    "the recent conversation.",
+                    push_required, nullptr);
+        add_command(commands, "history.list",
+                    "List this device's recent-reply History entries, newest first.",
+                    nullptr, nullptr);
+    }
+#if CONFIG_MUSE_S3LCD35_SDCARD
+    {
+        add_command(commands, "sd.info",
+                    "TF (microSD) card mount state, name, total and free bytes.",
+                    nullptr, nullptr);
+        cJSON *list_optional = cJSON_CreateObject();
+        cJSON_AddItemToObject(list_optional, "path",
+                              string_param("directory relative to card root, default root"));
+        add_command(commands, "sd.list",
+                    "List a directory on the TF card: entries with name, dir, size.",
+                    nullptr, list_optional);
+        cJSON *read_required = cJSON_CreateObject();
+        cJSON_AddItemToObject(read_required, "path",
+                              string_param("file path relative to card root"));
+        cJSON *read_optional = cJSON_CreateObject();
+        cJSON_AddItemToObject(read_optional, "offset",
+                              int_param("byte offset to start at (default 0); read 32KB per call"));
+        add_command(commands, "sd.read",
+                    "Read up to 32KB of a TF card file at offset as base64; payload has size, offset, total_size, truncated.",
+                    read_required, read_optional);
+        cJSON *write_required = cJSON_CreateObject();
+        cJSON_AddItemToObject(write_required, "path",
+                              string_param("file path relative to card root"));
+        cJSON *write_optional = cJSON_CreateObject();
+        cJSON_AddItemToObject(write_optional, "base64",
+                              string_param("file content base64, max 32KB decoded"));
+        cJSON_AddItemToObject(write_optional, "text",
+                              string_param("file content as text, max 32KB (instead of base64)"));
+        cJSON *append_param = cJSON_CreateObject();
+        cJSON_AddStringToObject(append_param, "type", "boolean");
+        cJSON_AddStringToObject(append_param, "description",
+                                "true: append this 32KB chunk instead of overwriting");
+        cJSON_AddItemToObject(write_optional, "append", append_param);
+        add_command(commands, "sd.write",
+                    "Write a file to the TF card from base64 or text (max 32KB per call; append=true for chunks), creating parent dirs. Payload has file_size.",
+                    write_required, write_optional);
+        cJSON *dl_required = cJSON_CreateObject();
+        cJSON_AddItemToObject(dl_required, "vm_path",
+                              string_param("file path on this VM, e.g. workspace/song.mp3"));
+        cJSON_AddItemToObject(dl_required, "sd_path",
+                              string_param("destination path relative to card root, e.g. music/song.mp3"));
+        add_command(commands, "sd.download",
+                    "Download a file from this VM straight to the TF card (streamed, multi-MB ok, max 64MB), creating parent dirs. Payload has path and bytes.",
+                    dl_required, nullptr);
+        cJSON_AddNumberToObject(cJSON_GetObjectItem(commands, "sd.download"), "timeout_ms", 600000);
+#if CONFIG_MUSE_SOUND_PLAY
+        cJSON *play_required = cJSON_CreateObject();
+        cJSON_AddItemToObject(play_required, "path",
+                              string_param("MP3 file path relative to card root"));
+        add_command(commands, "sd.play",
+                    "Stream an MP3 of any length from the TF card on the speaker. Success means queued; sd.stop stops it.",
+                    play_required, nullptr);
+        cJSON_AddNumberToObject(cJSON_GetObjectItem(commands, "sd.play"), "timeout_ms", 60000);
+        add_command(commands, "sd.stop",
+                    "Stop SD card MP3 streaming playback (sd.play).",
+                    nullptr, nullptr);
+#endif
+    }
+#endif
 #if CONFIG_MUSE_STACKCHAN_COMMANDS
     // Stack-Chan's head and its LEDs (main/app.c, stackchan_command).
     // Terse: link.register has 8 KB in all.

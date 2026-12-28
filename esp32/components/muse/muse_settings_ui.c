@@ -45,6 +45,7 @@
 #include "muse_board.h"
 #include "muse_touch.h"
 #include "muse_chat.h"
+#include "muse_history.h"
 /* Settings > Chat: side chats are the voice session's (Link's chat, muse_chat_link.c, has none), and a BLE-only
  * build's turns go through the phone, never the session. */
 #define CHAT_PAGE (CONFIG_MUSE_VOICE_SESSION && !CONFIG_MUSE_GADGET_BLE_STANDALONE)
@@ -206,6 +207,11 @@ static void scale_geometry(void)
     int chord = (int)(2 * (a < b ? a : b));
     int list_w = pr(LIST_W_REF * k);
     s_list_w = chord < list_w ? chord : list_w;
+    /* A flat landscape panel (480x320) scales by its short side, leaving
+     * the column half the screen wide; use the width instead. */
+    if (!muse_board->round && w > h) {
+        s_list_w = w - 28;
+    }
     /* The generated fonts have text only: the symbols in titles, rows and
      * values (back arrow, check marks, Wi-Fi, refresh, charge) come from
      * LVGL's built-in Montserrat, which carries them. */
@@ -276,6 +282,7 @@ static lv_obj_t *s_avatar_sources, *s_avatar_clear, *s_avatar_source_error;
 #endif
 static lv_obj_t *s_talk, *s_aboutp, *s_dev, *s_tests, *s_vib;
 static lv_obj_t *s_chatp;   /* Settings > Chat */
+static lv_obj_t *s_historyp;   /* Settings > History */
 #if CHAT_PAGE
 static lv_obj_t *s_home_chat;
 #endif
@@ -2788,6 +2795,57 @@ static void build_chat_page(lv_obj_t *tile)
 }
 #endif   /* CHAT_PAGE */
 
+/* ---------- History (recent replies, newest first) ---------- */
+
+#if CONFIG_MUSE_CJK_FONT
+LV_FONT_DECLARE(muse_font_cjk_16)
+#endif
+/* History text is replies, so it needs the caption font's CJK fallback,
+ * not the settings Montserrat (Korean shows as boxes there). */
+static const lv_font_t *history_font(void)
+{
+#if CONFIG_MUSE_CJK_FONT
+    static lv_font_t font;
+    if (!font.get_glyph_dsc) {
+        font = lv_font_unscii_16;
+        font.fallback = &muse_font_cjk_16;
+    }
+    return &font;
+#else
+    return &lv_font_unscii_16;
+#endif
+}
+
+static lv_obj_t *s_history_empty;
+static lv_obj_t *s_history_rows[MUSE_HISTORY_MAX];
+
+static void tick_history(void)
+{
+    int n = muse_history_count();
+    lv_obj_set_flag(s_history_empty, LV_OBJ_FLAG_HIDDEN, n > 0);
+    char text[MUSE_HISTORY_TEXT_MAX];
+    for (int i = 0; i < MUSE_HISTORY_MAX; i++) {
+        bool show = i < n && muse_history_get(i, text, sizeof(text));
+        lv_obj_set_flag(s_history_rows[i], LV_OBJ_FLAG_HIDDEN, !show);
+        if (show) {
+            lv_label_set_text(s_history_rows[i], text);
+        }
+    }
+}
+
+static void build_history_page(lv_obj_t *tile)
+{
+    lv_obj_t *list;
+    s_historyp = page(tile, "History", true, &list);
+    s_history_empty = note(list, "No replies yet this boot.");
+    for (int i = 0; i < MUSE_HISTORY_MAX; i++) {
+        s_history_rows[i] = note(list, "");
+        lv_obj_set_style_text_font(s_history_rows[i], history_font(), 0);
+        lv_obj_set_style_text_align(s_history_rows[i], LV_TEXT_ALIGN_LEFT, 0);
+    }
+    tick_history();
+}
+
 static void build_talk_page(lv_obj_t *tile)
 {
     lv_obj_t *list;
@@ -4087,6 +4145,7 @@ static const page_t TALK = { &s_talk, build_talk_page, NULL };
 #if CHAT_PAGE
 static const page_t CHAT = { &s_chatp, build_chat_page, NULL };
 #endif
+static const page_t HISTORY = { &s_historyp, build_history_page, NULL };
 static const page_t ABOUT = { &s_aboutp, build_about_page, NULL };
 #if CONFIG_MUSE_BOARD_WXM_WG1200
 static const page_t WEATHER = { &s_weather, build_weather_page, NULL };
@@ -4176,6 +4235,7 @@ static void build_home(lv_obj_t *tile)
 #if CHAT_PAGE
     row(list, LV_SYMBOL_LIST, "Chat", &s_home_chat, on_nav, (void *)&CHAT);
 #endif
+    row(list, LV_SYMBOL_LIST, "History", NULL, on_nav, (void *)&HISTORY);
     icon_row(list, MUSE_ICON_BATTERY, "Battery", &s_home_battery, on_nav, (void *)&BATTERY);
     icon_row(list, MUSE_ICON_BLUETOOTH, "Bluetooth", &s_home_ble, on_nav, (void *)&BLE);
 #if !CONFIG_MUSE_GADGET_BLE_STANDALONE
@@ -4472,6 +4532,8 @@ void muse_settings_ui_tick(bool visible)
     } else if (s_current == s_chatp) {
         tick_chat();
 #endif
+    } else if (s_current == s_historyp) {
+        tick_history();
     } else if (s_current == s_aboutp) {
         tick_about();
     } else if (s_current == s_dev) {

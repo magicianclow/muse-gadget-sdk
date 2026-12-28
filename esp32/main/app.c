@@ -33,7 +33,7 @@
 #include "cJSON.h"
 
 #include "esp_heap_caps.h"
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA || CONFIG_MUSE_S3LCD35_CAMERA
 #include "freertos/idf_additions.h"
 #endif
 #include "esp_random.h"
@@ -138,6 +138,9 @@
 #elif CONFIG_MUSE_MOSAICO_CAMERA
 #include "boards/mosaico_camera.h"
 #define camera_capture_base64 mosaico_camera_capture
+#elif CONFIG_MUSE_S3LCD35_CAMERA
+#include "boards/s3lcd35_camera.h"
+#define camera_capture_base64 s3lcd35_camera_capture
 #endif
 #if CONFIG_MUSE_STACKCHAN_COMMANDS
 #include "boards/stackchan_commands.h"
@@ -150,7 +153,17 @@
 #include "muse_settings.h"
 #include "muse_passcode.h"
 #include "muse_voice.h"
+#include "muse_chat.h"
 #include "muse_clock.h"
+#include "muse_history.h"
+#if CONFIG_MUSE_S3LCD35_SDCARD
+#include "boards/s3lcd35_sdcard.h"
+#include "vm_file_path.h"
+#include "mg_face_core.h"
+#include <dirent.h>
+#include <sys/stat.h>
+#include "mbedtls/base64.h"
+#endif
 // Muse joins Wi-Fi from its own settings, before or without pairing.
 #define WIFI_WITHOUT_PAIRING 1
 #else
@@ -4314,11 +4327,19 @@ static void draw_url_done(const image_fetch_result_t *r, void *user) {
 }
 #endif
 
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA || CONFIG_MUSE_S3LCD35_CAMERA
 typedef struct {
     noise_ctrl_session_generation_t session_generation;
     char request_id[64];
+#if CONFIG_MUSE_S3LCD35_SDCARD
+    char save_path[200];   /* camera.capture save_path: also write JPEG to TF card */
+    bool return_image;     /* false: save only, omit data_base64 */
+#endif
 } watcher_camera_task_args_t;
+#if CONFIG_MUSE_S3LCD35_SDCARD
+static long sd_save_jpeg_base64(const char *rel, const char *jpeg_b64);
+static bool sd_path_ok(const char *path);
+#endif
 
 // Camera output goes only to a central that
 // passed this connection's token proof. Over the BLE device session (its
@@ -4351,6 +4372,17 @@ static void watcher_camera_capture_task(void *arg) {
     if (ok) {
         cJSON *payload = cJSON_AddObjectToObject(result, "payload");
         cJSON_AddStringToObject(payload, "format", "jpeg-base64");
+#if CONFIG_MUSE_S3LCD35_SDCARD
+        if (args->save_path[0]) {
+            long saved = sd_save_jpeg_base64(args->save_path, image);
+            cJSON_AddStringToObject(payload, "saved_path", args->save_path);
+            cJSON_AddNumberToObject(payload, "saved_bytes", (double)saved);
+            if (saved < 0)
+                cJSON_AddStringToObject(payload, "save_error",
+                                        "could not save to SD card (mounted? FAT32?)");
+        }
+        if (args->return_image)
+#endif
         cJSON_AddStringToObject(payload, "data_base64", image);
     } else {
         cJSON *failure = cJSON_AddObjectToObject(result, "error");
@@ -4404,6 +4436,615 @@ static cJSON *command_error(const char *code, const char *message) {
     if (!cJSON_AddItemToObject(result, "error", error)) cJSON_Delete(error);
     return result;
 }
+
+#if CONFIG_MUSE_S3LCD35_SDCARD
+/* ---- TF card commands (sd.*): paths are relative to /sdcard ---- */
+#define SD_READ_MAX (32 * 1024)
+#define SD_WRITE_MAX (32 * 1024)
+
+static bool sd_path_ok(const char *path)
+{
+    return path && path[0] && !strstr(path, "..") && path[0] != '/';
+}
+
+static cJSON *sd_ok_payload(cJSON **payload_out)
+{
+    cJSON *ok = cJSON_CreateObject();
+    cJSON_AddBoolToObject(ok, "ok", true);
+    *payload_out = cJSON_AddObjectToObject(ok, "payload");
+    return ok;
+}
+
+static cJSON *sd_ensure_or_error(void)
+{
+    esp_err_t err = s3lcd35_sdcard_ensure();
+    if (err == ESP_OK) return NULL;
+    return command_error("sd_not_mounted",
+                         "SD card not mounted (insert a FAT32 TF card)");
+}
+
+static cJSON *sd_info_command(void)
+{
+    s3lcd35_sdcard_ensure();
+    uint64_t total = 0, freeb = 0;
+    char name[16];
+    s3lcd35_sdcard_info(&total, &freeb, name, sizeof(name));
+    cJSON *payload = NULL;
+    cJSON *ok = sd_ok_payload(&payload);
+    if (payload) {
+        cJSON_AddBoolToObject(payload, "mounted", s3lcd35_sdcard_mounted());
+        cJSON_AddStringToObject(payload, "name", name);
+        cJSON_AddNumberToObject(payload, "total_bytes", (double)total);
+        cJSON_AddNumberToObject(payload, "free_bytes", (double)freeb);
+    }
+    return ok;
+}
+
+static cJSON *sd_list_command(cJSON *params)
+{
+    cJSON *p = cJSON_GetObjectItem(params, "path");
+    const char *rel = cJSON_IsString(p) && p->valuestring[0] ? p->valuestring : ".";
+    if (strcmp(rel, ".") != 0 && !sd_path_ok(rel))
+        return command_error("bad_params", "path must be relative, no ..");
+    cJSON *err = sd_ensure_or_error();
+    if (err) return err;
+    char full[256];
+    snprintf(full, sizeof(full), "%s/%s", S3LCD35_SD_MOUNT, rel);
+    DIR *dir = opendir(full);
+    if (!dir) return command_error("sd_io", "cannot open directory");
+    cJSON *payload = NULL;
+    cJSON *ok = sd_ok_payload(&payload);
+    cJSON *entries = payload ? cJSON_AddArrayToObject(payload, "entries") : NULL;
+    struct dirent *de;
+    int count = 0;
+    while (entries && count < 128 && (de = readdir(dir)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char child[320];
+        if (snprintf(child, sizeof(child), "%s/%.200s", full, de->d_name) >= (int)sizeof(child)) continue;
+        struct stat st;
+        cJSON *e = cJSON_CreateObject();
+        cJSON_AddStringToObject(e, "name", de->d_name);
+        if (stat(child, &st) == 0) {
+            cJSON_AddBoolToObject(e, "dir", S_ISDIR(st.st_mode));
+            cJSON_AddNumberToObject(e, "size", (double)st.st_size);
+        }
+        cJSON_AddItemToArray(entries, e);
+        count++;
+    }
+    closedir(dir);
+    return ok;
+}
+
+static cJSON *sd_read_command(cJSON *params)
+{
+    cJSON *p = cJSON_GetObjectItem(params, "path");
+    if (!cJSON_IsString(p) || !sd_path_ok(p->valuestring))
+        return command_error("bad_params", "path (relative string) required");
+    cJSON *off = cJSON_GetObjectItem(params, "offset");
+    long offset = cJSON_IsNumber(off) ? (long)off->valuedouble : 0;
+    if (offset < 0) return command_error("bad_params", "offset must be >= 0");
+    cJSON *err = sd_ensure_or_error();
+    if (err) return err;
+    char full[256];
+    if (snprintf(full, sizeof(full), "%s/%.200s", S3LCD35_SD_MOUNT, p->valuestring) >= (int)sizeof(full))
+        return command_error("bad_params", "path too long");
+    FILE *f = fopen(full, "rb");
+    if (!f) return command_error("sd_io", "cannot open file");
+    struct stat st;
+    long total = fstat(fileno(f), &st) == 0 ? (long)st.st_size : -1;
+    if (offset > 0 && fseek(f, offset, SEEK_SET) != 0) {
+        fclose(f);
+        return command_error("sd_io", "cannot seek to offset");
+    }
+    uint8_t *buf = heap_caps_malloc(SD_READ_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) { fclose(f); return command_error("out_of_memory", "read buffer"); }
+    size_t n = fread(buf, 1, SD_READ_MAX, f);
+    bool truncated = total >= 0 ? (offset + (long)n < total) : !feof(f);
+    fclose(f);
+    size_t b64_len = 0;
+    mbedtls_base64_encode(NULL, 0, &b64_len, buf, n);
+    char *b64 = heap_caps_malloc(b64_len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!b64) { free(buf); return command_error("out_of_memory", "b64 buffer"); }
+    mbedtls_base64_encode((unsigned char *)b64, b64_len + 1, &b64_len, buf, n);
+    b64[b64_len] = '\0';
+    free(buf);
+    cJSON *payload = NULL;
+    cJSON *ok = sd_ok_payload(&payload);
+    if (payload) {
+        cJSON_AddStringToObject(payload, "path", p->valuestring);
+        cJSON_AddNumberToObject(payload, "size", (double)n);
+        cJSON_AddNumberToObject(payload, "offset", (double)offset);
+        cJSON_AddNumberToObject(payload, "total_size", (double)total);
+        cJSON_AddBoolToObject(payload, "truncated", truncated);
+        cJSON_AddStringToObject(payload, "base64", b64);
+    }
+    free(b64);
+    return ok;
+}
+
+static cJSON *sd_write_command(cJSON *params)
+{
+    cJSON *p = cJSON_GetObjectItem(params, "path");
+    cJSON *data = cJSON_GetObjectItem(params, "base64");
+    cJSON *text = cJSON_GetObjectItem(params, "text");
+    if (!cJSON_IsString(p) || !sd_path_ok(p->valuestring))
+        return command_error("bad_params", "path (relative string) required");
+    if (!cJSON_IsString(data) && !cJSON_IsString(text))
+        return command_error("bad_params", "base64 or text required");
+    cJSON *err = sd_ensure_or_error();
+    if (err) return err;
+    uint8_t *buf = NULL;
+    size_t n = 0;
+    if (cJSON_IsString(text)) {
+        n = strlen(text->valuestring);
+        if (n > SD_WRITE_MAX) return command_error("bad_params", "text over 32KB");
+        buf = (uint8_t *)text->valuestring;
+    } else {
+        buf = heap_caps_malloc(SD_WRITE_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!buf) return command_error("out_of_memory", "write buffer");
+        if (mbedtls_base64_decode(buf, SD_WRITE_MAX, &n,
+                (const unsigned char *)data->valuestring,
+                strlen(data->valuestring)) != 0) {
+            free(buf);
+            return command_error("bad_params", "invalid base64 or over 32KB");
+        }
+    }
+    cJSON *app = cJSON_GetObjectItem(params, "append");
+    bool append = cJSON_IsBool(app) && cJSON_IsTrue(app);
+    char full[256];
+    if (snprintf(full, sizeof(full), "%s/%.200s", S3LCD35_SD_MOUNT, p->valuestring) >= (int)sizeof(full)) {
+        if (!cJSON_IsString(text)) free(buf);
+        return command_error("bad_params", "path too long");
+    }
+    /* create parent dirs one level deep segments */
+    for (char *s = full + strlen(S3LCD35_SD_MOUNT) + 1; *s; s++) {
+        if (*s == '/') { *s = '\0'; mkdir(full, 0777); *s = '/'; }
+    }
+    FILE *f = fopen(full, append ? "ab" : "wb");
+    if (!f) {
+        if (buf != (uint8_t *)(cJSON_IsString(text) ? text->valuestring : NULL)) free(buf);
+        return command_error("sd_io", "cannot create file");
+    }
+    size_t written = fwrite(buf, 1, n, f);
+    long file_size = -1;
+    if (fseek(f, 0, SEEK_END) == 0) file_size = ftell(f);
+    fclose(f);
+    if (!cJSON_IsString(text)) free(buf);
+    if (written != n) return command_error("sd_io", "short write (card full?)");
+    cJSON *payload = NULL;
+    cJSON *ok = sd_ok_payload(&payload);
+    if (payload) {
+        cJSON_AddStringToObject(payload, "path", p->valuestring);
+        cJSON_AddNumberToObject(payload, "size", (double)n);
+        cJSON_AddBoolToObject(payload, "append", append);
+        cJSON_AddNumberToObject(payload, "file_size", (double)file_size);
+    }
+    return ok;
+}
+
+/* Save a base64 JPEG (camera.capture output) to the card. Returns bytes
+ * written, or -1. Decodes in PSRAM; the base64 string already lives there. */
+static long sd_save_jpeg_base64(const char *rel, const char *jpeg_b64)
+{
+    if (!sd_path_ok(rel) || !jpeg_b64) return -1;
+    if (s3lcd35_sdcard_ensure() != ESP_OK) return -1;
+    size_t cap = strlen(jpeg_b64) * 3 / 4 + 4;
+    uint8_t *buf = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) return -1;
+    size_t n = 0;
+    if (mbedtls_base64_decode(buf, cap, &n,
+            (const unsigned char *)jpeg_b64, strlen(jpeg_b64)) != 0) {
+        free(buf);
+        return -1;
+    }
+    char full[256];
+    long written = -1;
+    if (snprintf(full, sizeof(full), "%s/%.200s", S3LCD35_SD_MOUNT, rel) < (int)sizeof(full)) {
+        for (char *q = full + strlen(S3LCD35_SD_MOUNT) + 1; *q; q++) {
+            if (*q == '/') { *q = '\0'; mkdir(full, 0777); *q = '/'; }
+        }
+        FILE *f = fopen(full, "wb");
+        if (f) {
+            if (fwrite(buf, 1, n, f) == n) written = (long)n;
+            fclose(f);
+        }
+    }
+    free(buf);
+    return written;
+}
+
+#if CONFIG_MUSE_SOUND_PLAY
+/* sd.play: stream an MP3 on the card of any length. Segments target ~8s
+ * of audio (size adapted from the first segment's bitrate), each decoded
+ * to 16kHz PCM in PSRAM and queued through the muse_voice clip path; the
+ * next segment is decoded while the current one plays and queued within
+ * 10ms of the previous finishing, so boundaries have no audible gap.
+ * Decoding goes through a persistent streaming decoder and the bytes it
+ * leaves unconsumed (a trailing partial frame) are carried into the next
+ * segment, so boundaries neither drop nor repeat a frame.
+ * Peak PSRAM ~960KB (MP3 buffer + decode alloc + playing segment) and
+ * mute/call/PTT rules apply unchanged. A talk press, call or mute bumps
+ * muse_voice_clip_drops(), which aborts the stream; a reply pauses the
+ * clip and it resumes after, segment included. sd.stop cuts it short. */
+#define SD_PLAY_SEG_MIN (96 * 1024)
+#define SD_PLAY_SEG_MAX (384 * 1024)
+#define SD_PLAY_RATE 16000
+#define SD_PLAY_SEG_TARGET_S 8
+
+typedef struct {
+    noise_ctrl_session_generation_t session_generation;
+    char request_id[64];
+    char path[200];
+    uint32_t session;
+    unsigned owner;
+    uint32_t drops;
+} sd_play_args_t;
+
+static volatile bool s_sd_stream_active;
+static volatile bool s_sd_stream_stop;
+
+static bool sd_play_session_is(uint32_t session)
+{
+    return noise_ctrl_session_live() == session;
+}
+
+static bool sd_stream_aborted(const sd_play_args_t *a)
+{
+    return s_sd_stream_stop || muse_voice_clip_drops() != a->drops ||
+           muse_voice_clip_muted() || !sd_play_session_is(a->session);
+}
+
+static void sd_play_task(void *arg)
+{
+    sd_play_args_t *a = arg;
+    cJSON *result = NULL;
+    char full[256];
+    uint8_t *mp3 = NULL;
+    const char *code = NULL, *msg = NULL;
+    long file_size = 0;
+    size_t total_frames = 0;
+    bool reported = false;
+    s_sd_stream_stop = false;
+    s_sd_stream_active = true;
+    s3lcd35_sdcard_activity_begin();
+    FILE *f = NULL;
+    if (s3lcd35_sdcard_ensure() != ESP_OK) {
+        code = "sd_not_mounted"; msg = "SD card not mounted (insert a FAT32 TF card)";
+    } else if (snprintf(full, sizeof(full), "%s/%.200s", S3LCD35_SD_MOUNT, a->path) >= (int)sizeof(full)) {
+        code = "bad_params"; msg = "path too long";
+    } else if (!(f = fopen(full, "rb"))) {
+        code = "sd_io"; msg = "cannot open file";
+    } else {
+        fseek(f, 0, SEEK_END);
+        file_size = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        mp3 = heap_caps_malloc(SD_PLAY_SEG_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!mp3) { code = "out_of_memory"; msg = "play buffer"; }
+        else if (file_size <= 0) { code = "empty"; msg = "the file is empty"; }
+    }
+    size_t seg_bytes = SD_PLAY_SEG_MIN;
+    /* Segment PCM cap: ~10s bounds the decode alloc; hitting it just ends
+     * the segment early, the carried-over bytes continue seamlessly. */
+    const size_t cap_frames = (size_t)SD_PLAY_RATE * 10;
+    muse_mp3_stream_t *stream = code ? NULL : muse_chat_mp3_stream_new();
+    if (!code && !stream) { code = "out_of_memory"; msg = "play decoder"; }
+    size_t have = 0; /* bytes in mp3, incl. the previous segment's tail */
+    bool eof = false;
+    while (!code && !sd_stream_aborted(a)) {
+        while (!eof && have < seg_bytes) {
+            size_t want = seg_bytes - have < 32 * 1024 ? seg_bytes - have : 32 * 1024;
+            size_t got = fread(mp3 + have, 1, want, f);
+            have += got;
+            if (got < want) eof = true;
+        }
+        if (!have) break; /* EOF, everything consumed */
+        int16_t *pcm = NULL;
+        size_t consumed = 0;
+        size_t frames = muse_chat_mp3_stream_decode(stream, mp3, have, eof,
+                                                    cap_frames, &pcm, &consumed);
+        if (consumed > have) consumed = have;
+        if (frames && consumed) {
+            /* Adapt: aim for ~8s segments so boundaries are rare. */
+            size_t bps = consumed * SD_PLAY_RATE / frames; /* bytes per second */
+            if (bps) {
+                seg_bytes = bps * SD_PLAY_SEG_TARGET_S;
+                if (seg_bytes < SD_PLAY_SEG_MIN) seg_bytes = SD_PLAY_SEG_MIN;
+                if (seg_bytes > SD_PLAY_SEG_MAX) seg_bytes = SD_PLAY_SEG_MAX;
+            }
+        }
+        /* Carry the unconsumed tail (a partial frame) into the next segment. */
+        have -= consumed;
+        if (have && consumed) memmove(mp3, mp3 + consumed, have);
+        if (!pcm) { code = "out_of_memory"; msg = "the gadget couldn't allocate the sound"; break; }
+        if (!frames) {
+            free(pcm);
+            if (eof) {
+                if (!total_frames) { code = "not_mp3"; msg = "it couldn't be decoded as MP3"; }
+                break;
+            }
+            if (!consumed) {
+                /* No progress and not EOF: junk the decoder won't take.
+                 * Drop half the buffer rather than spin on it. */
+                if (have < seg_bytes) break;
+                have /= 2;
+                memmove(mp3, mp3 + have, have);
+            }
+            continue; /* tag/junk skipped; read more and decode again */
+        }
+        total_frames += frames;
+        /* Wait for the previous segment to finish (decoded ahead above),
+         * then queue this one. BUSY just means keep waiting. */
+        muse_voice_clip_t queued = MUSE_VOICE_CLIP_BUSY;
+        while (!sd_stream_aborted(a)) {
+            queued = muse_voice_request_clip(pcm, frames, a->owner, a->drops,
+                                             sd_play_session_is, a->session);
+            if (queued != MUSE_VOICE_CLIP_BUSY) break;
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (queued == MUSE_VOICE_CLIP_QUEUED) {
+            pcm = NULL;
+            if (!reported) {
+                reported = true;
+                cJSON *payload = NULL;
+                result = sd_ok_payload(&payload);
+                if (payload) {
+                    cJSON_AddBoolToObject(payload, "queued", true);
+                    cJSON_AddBoolToObject(payload, "streaming", true);
+                    cJSON_AddStringToObject(payload, "path", a->path);
+                    cJSON_AddNumberToObject(payload, "bytes", (double)file_size);
+                }
+                noise_ctrl_send_command_result(a->session_generation, a->request_id, result);
+                result = NULL;
+            }
+        } else {
+            free(pcm);
+            if (!reported) {
+                switch (queued) {
+                case MUSE_VOICE_CLIP_MUTED: code = "muted"; msg = "speaker is off or muted"; break;
+                case MUSE_VOICE_CLIP_DROPPED: code = "interrupted"; msg = "a talk press, call or mute came while it got ready"; break;
+                case MUSE_VOICE_CLIP_FENCED:
+                case MUSE_VOICE_CLIP_STALE: code = "session_changed"; msg = "the gadget's connection changed"; break;
+                default: code = "unsupported"; msg = "this gadget's speaker isn't available"; break;
+                }
+            }
+            break;
+        }
+        if (eof && !have) break; /* last segment queued */
+    }
+    muse_chat_mp3_stream_free(stream);
+    if (f) fclose(f);
+    free(mp3);
+    s3lcd35_sdcard_activity_end();
+    s_sd_stream_active = false;
+    if (!reported) {
+        if (!code && !total_frames) { code = "interrupted"; msg = "playback was stopped"; }
+        result = code ? command_error(code, msg) : sd_ok_payload(NULL);
+        noise_ctrl_send_command_result(a->session_generation, a->request_id, result);
+    }
+    free(a);
+    vTaskDeleteWithCaps(NULL);
+}
+
+static cJSON *sd_play_command(cJSON *params, const char *request_id,
+                              noise_ctrl_session_generation_t session_generation)
+{
+    cJSON *p = cJSON_GetObjectItem(params, "path");
+    if (!cJSON_IsString(p) || !sd_path_ok(p->valuestring) || strlen(p->valuestring) >= 200)
+        return command_error("bad_params", "path (relative string) required");
+    if (!muse_voice_clip_supported())
+        return command_error("unsupported", "this gadget's speaker isn't available");
+    if (muse_voice_clip_muted())
+        return command_error("muted", "speaker is off or muted");
+    if (s_sd_stream_active)
+        return command_error("busy", "an SD stream is already playing (sd.stop first)");
+    if (muse_voice_clip_pending())
+        return command_error("busy", "another sound is playing or waiting");
+    sd_play_args_t *a = calloc(1, sizeof(*a));
+    if (!a) return command_error("out_of_memory", "failed to allocate play request");
+    a->session_generation = session_generation;
+    strncpy(a->request_id, request_id ? request_id : "", sizeof(a->request_id) - 1);
+    strncpy(a->path, p->valuestring, sizeof(a->path) - 1);
+    a->session = noise_ctrl_session_live();
+    a->owner = muse_voice_owner();
+    a->drops = muse_voice_clip_drops();
+    if (xTaskCreateWithCaps(sd_play_task, "sd_play", 6144, a, 4, NULL,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        free(a);
+        return command_error("out_of_memory", "failed to start playback");
+    }
+    cJSON *async = cJSON_CreateObject();
+    cJSON_AddBoolToObject(async, "_async", true);
+    return async;
+}
+
+static cJSON *sd_stop_command(void)
+{
+    bool was = s_sd_stream_active;
+    if (was) {
+        s_sd_stream_stop = true;
+        muse_voice_clip_call_started(); /* drops the clip playing now, for good */
+    }
+    cJSON *payload = NULL;
+    cJSON *ok = sd_ok_payload(&payload);
+    if (payload) cJSON_AddBoolToObject(payload, "stopped", was);
+    return ok;
+}
+#endif /* CONFIG_MUSE_SOUND_PLAY */
+
+/* sd.download: stream a VM file (Range GETs over this session, like
+ * sound.play) straight to the card in max-body chunks, so multi-MB files
+ * never sit in RAM. PSRAM chunk buffer only. Async result like sd.play. */
+#define SD_DL_MAX_BYTES (64u * 1024u * 1024u)
+#define SD_DL_TIMEOUT_US (10LL * 60 * 1000000LL)
+typedef struct {
+    noise_ctrl_session_generation_t generation;
+    uint32_t session;
+    char request_id[64];
+    char vm_path[256];
+    char sd_path[200];
+} sd_dl_args_t;
+static struct {
+    SemaphoreHandle_t lock;
+    uint32_t gen;
+    uint8_t *buf;
+    size_t cap, len;
+    int status;
+    bool done, complete, too_large;
+    face_head_t head;
+} s_sd_dl_rx;
+static void sd_dl_on_frame(void *ctx, int status, const uint8_t *data, size_t len, bool end)
+{
+    xSemaphoreTake(s_sd_dl_rx.lock, portMAX_DELAY);
+    if ((uint32_t)(uintptr_t)ctx == s_sd_dl_rx.gen && !s_sd_dl_rx.done) {
+        if (status) s_sd_dl_rx.status = status;
+        bool ok = true;
+        if (len && (s_sd_dl_rx.status == 200 || s_sd_dl_rx.status == 206)) {
+            if (len > s_sd_dl_rx.cap - s_sd_dl_rx.len) { s_sd_dl_rx.too_large = true; ok = false; }
+            else { memcpy(s_sd_dl_rx.buf + s_sd_dl_rx.len, data, len); s_sd_dl_rx.len += len; }
+        }
+        s_sd_dl_rx.complete = end && status >= 0 && ok;
+        s_sd_dl_rx.done = end || status < 0 || !ok;
+    }
+    xSemaphoreGive(s_sd_dl_rx.lock);
+}
+static void sd_dl_on_header(void *ctx, const char *name, size_t name_len,
+                            const char *value, size_t value_len)
+{
+    xSemaphoreTake(s_sd_dl_rx.lock, portMAX_DELAY);
+    if ((uint32_t)(uintptr_t)ctx == s_sd_dl_rx.gen && !s_sd_dl_rx.done)
+        face_head_header(&s_sd_dl_rx.head, name, name_len, value, value_len);
+    xSemaphoreGive(s_sd_dl_rx.lock);
+}
+static void sd_dl_task(void *arg)
+{
+    s3lcd35_sdcard_activity_begin();
+    sd_dl_args_t *a = arg;
+    const char *code = NULL, *msg = NULL;
+    size_t total_written = 0;
+    uint32_t file_total = 0;
+    char *url = vm_file_request_path(a->vm_path);
+    char full[256];
+    FILE *f = NULL;
+    uint8_t *buf = NULL;
+    size_t chunk = noise_ctrl_req_max_body();
+    if (!chunk) chunk = 16384;
+    if (s3lcd35_sdcard_ensure() != ESP_OK) { code = "sd_not_mounted"; msg = "SD card not mounted"; }
+    else if (!url) { code = "out_of_memory"; msg = "request path"; }
+    else if (snprintf(full, sizeof(full), "%s/%.200s", S3LCD35_SD_MOUNT, a->sd_path) >= (int)sizeof(full)) {
+        code = "bad_params"; msg = "path too long";
+    } else {
+        for (char *q = full + strlen(S3LCD35_SD_MOUNT) + 1; *q; q++)
+            if (*q == '/') { *q = '\0'; mkdir(full, 0777); *q = '/'; }
+        f = fopen(full, "wb");
+        if (!f) { code = "sd_io"; msg = "cannot create file"; }
+        buf = heap_caps_malloc(chunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (f && !buf) { code = "out_of_memory"; msg = "download buffer"; }
+    }
+    int64_t deadline = esp_timer_get_time() + SD_DL_TIMEOUT_US;
+    bool sized = false, done_file = false;
+    while (!code && !done_file) {
+        if (noise_ctrl_session_live() != a->session) { code = "session_changed"; msg = "connection changed"; break; }
+        if (esp_timer_get_time() >= deadline) { code = "download_failed"; msg = "timed out"; break; }
+        char range[48];
+        snprintf(range, sizeof(range), "bytes=%u-%u", (unsigned)total_written,
+                 (unsigned)(total_written + chunk - 1));
+        const char *headers[] = { "Range", range, NULL };
+        xSemaphoreTake(s_sd_dl_rx.lock, portMAX_DELAY);
+        uint32_t token = ++s_sd_dl_rx.gen;
+        s_sd_dl_rx.buf = buf; s_sd_dl_rx.cap = chunk; s_sd_dl_rx.len = 0;
+        s_sd_dl_rx.status = 0;
+        s_sd_dl_rx.done = s_sd_dl_rx.complete = s_sd_dl_rx.too_large = false;
+        face_head_reset(&s_sd_dl_rx.head);
+        xSemaphoreGive(s_sd_dl_rx.lock);
+        int64_t id = noise_ctrl_req_open_bound_hdr(a->session, false, "GET", url,
+                        headers, true, sd_dl_on_frame, sd_dl_on_header,
+                        (void *)(uintptr_t)token);
+        while (id) {
+            xSemaphoreTake(s_sd_dl_rx.lock, portMAX_DELAY);
+            bool d = s_sd_dl_rx.done;
+            xSemaphoreGive(s_sd_dl_rx.lock);
+            if (d || esp_timer_get_time() >= deadline ||
+                noise_ctrl_session_live() != a->session) break;
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        xSemaphoreTake(s_sd_dl_rx.lock, portMAX_DELAY);
+        s_sd_dl_rx.gen++;
+        s_sd_dl_rx.buf = NULL;
+        size_t got = s_sd_dl_rx.len;
+        int status = s_sd_dl_rx.status;
+        bool complete = s_sd_dl_rx.complete, too_large = s_sd_dl_rx.too_large;
+        bool have_total = s_sd_dl_rx.head.have_total;
+        uint32_t tot = s_sd_dl_rx.head.total;
+        xSemaphoreGive(s_sd_dl_rx.lock);
+        if (id && !complete) noise_ctrl_req_cancel(id);
+        if (!id) { code = "download_failed"; msg = "couldn't send request"; break; }
+        if (status == 404) { code = "not_found"; msg = "no such file on this VM"; break; }
+        if (status == 416) { done_file = true; break; }
+        if (too_large || !complete) { code = "download_failed"; msg = "transfer interrupted"; break; }
+        if (status != 206 && !(status == 200 && total_written == 0)) {
+            code = "download_failed"; msg = "VM answered unexpected status"; break;
+        }
+        if (have_total) { sized = true; file_total = tot; }
+        if (sized && file_total > SD_DL_MAX_BYTES) { code = "too_large"; msg = "file over 64MB"; break; }
+        if (got && fwrite(buf, 1, got, f) != got) { code = "sd_io"; msg = "short write (card full?)"; break; }
+        total_written += got;
+        if (sized && total_written >= file_total) done_file = true;
+        else if (got < chunk) done_file = true;
+    }
+    if (f) fclose(f);
+    s3lcd35_sdcard_activity_end();
+    free(buf);
+    free(url);
+    cJSON *result;
+    if (code) {
+        result = command_error(code, msg);
+    } else {
+        cJSON *payload = NULL;
+        result = sd_ok_payload(&payload);
+        if (payload) {
+            cJSON_AddStringToObject(payload, "path", a->sd_path);
+            cJSON_AddNumberToObject(payload, "bytes", (double)total_written);
+            cJSON_AddNumberToObject(payload, "file_size", (double)total_written);
+        }
+    }
+    noise_ctrl_send_command_result(a->generation, a->request_id, result);
+    free(a);
+    vTaskDeleteWithCaps(NULL);
+}
+static cJSON *sd_download_command(cJSON *params, const char *request_id,
+                                  noise_ctrl_session_generation_t generation)
+{
+    cJSON *vp = cJSON_GetObjectItem(params, "vm_path");
+    if (!cJSON_IsString(vp)) vp = cJSON_GetObjectItem(params, "path");
+    cJSON *sp = cJSON_GetObjectItem(params, "sd_path");
+    if (!cJSON_IsString(sp)) sp = cJSON_GetObjectItem(params, "dest");
+    if (!cJSON_IsString(vp) || !vp->valuestring[0] || strlen(vp->valuestring) >= 256 ||
+        strstr(vp->valuestring, ".."))
+        return command_error("bad_params", "vm_path (VM file path) required");
+    if (!cJSON_IsString(sp) || !sd_path_ok(sp->valuestring) || strlen(sp->valuestring) >= 200)
+        return command_error("bad_params", "sd_path (relative card path) required");
+    if (!s_sd_dl_rx.lock) {
+        s_sd_dl_rx.lock = xSemaphoreCreateMutex();
+        if (!s_sd_dl_rx.lock) return command_error("out_of_memory", "download lock");
+    }
+    sd_dl_args_t *a = calloc(1, sizeof(*a));
+    if (!a) return command_error("out_of_memory", "download request");
+    a->generation = generation;
+    a->session = noise_ctrl_session_live();
+    strncpy(a->request_id, request_id ? request_id : "", sizeof(a->request_id) - 1);
+    strncpy(a->vm_path, vp->valuestring, sizeof(a->vm_path) - 1);
+    strncpy(a->sd_path, sp->valuestring, sizeof(a->sd_path) - 1);
+    if (xTaskCreateWithCaps(sd_dl_task, "sd_dl", 6144, a, 4, NULL,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        free(a);
+        return command_error("out_of_memory", "failed to start download");
+    }
+    cJSON *async = cJSON_CreateObject();
+    cJSON_AddBoolToObject(async, "_async", true);
+    return async;
+}
+
+#endif /* CONFIG_MUSE_S3LCD35_SDCARD */
 
 static char *json_strdup_string(cJSON *params, const char *key) {
     cJSON *item = params ? cJSON_GetObjectItem(params, key) : NULL;
@@ -5277,7 +5918,7 @@ static cJSON *on_ws_command(
         return mg_face_command(params, request_id, session_generation);
     }
 #endif
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA || CONFIG_MUSE_S3LCD35_CAMERA
     if (strcmp(command, "camera.capture") == 0) {
         if (!camera_output_ok()) {
             return command_error("proof_required", "camera output needs this connection's token proof");
@@ -5286,6 +5927,20 @@ static cJSON *on_ws_command(
         if (!args) return command_error("out_of_memory", "failed to allocate camera request");
         args->session_generation = session_generation;
         strncpy(args->request_id, request_id, sizeof(args->request_id) - 1);
+#if CONFIG_MUSE_S3LCD35_SDCARD
+        args->return_image = true;
+        cJSON *save_path = cJSON_GetObjectItem(params, "save_path");
+        if (cJSON_IsString(save_path) && save_path->valuestring[0]) {
+            if (!sd_path_ok(save_path->valuestring) ||
+                strlen(save_path->valuestring) >= sizeof(args->save_path)) {
+                free(args);
+                return command_error("bad_params", "save_path must be relative, no ..");
+            }
+            strncpy(args->save_path, save_path->valuestring, sizeof(args->save_path) - 1);
+        }
+        cJSON *ret = cJSON_GetObjectItem(params, "return_image");
+        if (cJSON_IsBool(ret)) args->return_image = cJSON_IsTrue(ret);
+#endif
         if (xTaskCreateWithCaps(watcher_camera_capture_task, "camera_capture", 8192,
                                 args, 4, NULL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
             free(args);
@@ -5295,6 +5950,64 @@ static cJSON *on_ws_command(
         cJSON_AddBoolToObject(async, "_async", true);
         return async;
     }
+#endif
+    if (strcmp(command, "chat.switch") == 0) {
+        /* Move voice turns to another chat: session_id is that chat's UUID,
+         * or "" for the main chat. Lets Muse switch chats on a voice ask. */
+        cJSON *sid = cJSON_GetObjectItem(params, "session_id");
+        if (!cJSON_IsString(sid)) {
+            return command_error("bad_params", "session_id (string) required");
+        }
+        if (!muse_settings_set_chat_session(sid->valuestring)) {
+            return command_error("bad_params", "session_id is not a chat id");
+        }
+        cJSON *ok = cJSON_CreateObject();
+        cJSON_AddBoolToObject(ok, "ok", true);
+        cJSON *payload = cJSON_AddObjectToObject(ok, "payload");
+        if (payload) {
+            cJSON_AddStringToObject(payload, "session_id", sid->valuestring);
+        }
+        return ok;
+    }
+    if (strcmp(command, "history.push") == 0) {
+        /* Insert text (e.g. a boot-time summary) at the top of History. */
+        cJSON *text = cJSON_GetObjectItem(params, "text");
+        if (!cJSON_IsString(text) || !text->valuestring[0]) {
+            return command_error("bad_params", "text (string) required");
+        }
+        muse_history_add(text->valuestring);
+        cJSON *ok = cJSON_CreateObject();
+        cJSON_AddBoolToObject(ok, "ok", true);
+        cJSON *payload = cJSON_AddObjectToObject(ok, "payload");
+        if (payload) {
+            cJSON_AddNumberToObject(payload, "count", muse_history_count());
+        }
+        return ok;
+    }
+    if (strcmp(command, "history.list") == 0) {
+        cJSON *ok = cJSON_CreateObject();
+        cJSON_AddBoolToObject(ok, "ok", true);
+        cJSON *payload = cJSON_AddObjectToObject(ok, "payload");
+        cJSON *entries = payload ? cJSON_AddArrayToObject(payload, "entries") : NULL;
+        char text[MUSE_HISTORY_TEXT_MAX];
+        for (int i = 0; entries && muse_history_get(i, text, sizeof(text)); i++) {
+            cJSON_AddItemToArray(entries, cJSON_CreateString(text));
+        }
+        return ok;
+    }
+#if CONFIG_MUSE_S3LCD35_SDCARD
+    if (strcmp(command, "sd.info") == 0) return sd_info_command();
+    if (strcmp(command, "sd.list") == 0) return sd_list_command(params);
+    if (strcmp(command, "sd.read") == 0) return sd_read_command(params);
+    if (strcmp(command, "sd.write") == 0) return sd_write_command(params);
+    if (strcmp(command, "sd.download") == 0)
+        return sd_download_command(params, request_id, session_generation);
+#if CONFIG_MUSE_SOUND_PLAY
+    if (strcmp(command, "sd.play") == 0)
+        return sd_play_command(params, request_id, session_generation);
+    if (strcmp(command, "sd.stop") == 0)
+        return sd_stop_command();
+#endif
 #endif
 #if CONFIG_HOMEHUB_VOICE
     if (strcmp(command, "voice.configure") == 0) {

@@ -208,7 +208,13 @@ dependencies:
   espressif/esp_video:
     version: "~2.5.0"
     rules:
-      - if: '$CONFIG{MUSE_BOARD_ID} in ["waveshare_p4_lcd35", "esp_mosaico"]'
+      - if: '$CONFIG{MUSE_BOARD_ID} in ["waveshare_p4_lcd35", "esp_mosaico", "waveshare_s3_lcd_35"]'
+  # Software JPEG for the S3 LCD 3.5's OV5640 (no hardware encoder on S3);
+  # CbYCrY input needs v1.0+.
+  espressif/esp_new_jpeg:
+    version: "^1.0.0"
+    rules:
+      - if: "$CONFIG{MUSE_S3LCD35_CAMERA_DEPS} == \"y\""
   # The 1.9's panel is an SH8601 (its touch controller, a CST816S, is above).
   # This board drives esp_lcd itself rather than through a vendor BSP.
   # The 1.43C's panel uses it too.

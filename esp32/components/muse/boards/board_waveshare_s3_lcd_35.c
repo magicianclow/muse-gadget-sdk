@@ -48,6 +48,12 @@
 #include "muse_press_order.h"
 #include "muse_mem.h"
 #include "muse_pmu.h"
+#if CONFIG_MUSE_S3LCD35_CAMERA
+#include "s3lcd35_camera.h"
+#endif
+#if CONFIG_MUSE_S3LCD35_SDCARD
+#include "s3lcd35_sdcard.h"
+#endif
 
 static const char *TAG = "board";
 
@@ -71,6 +77,7 @@ static const char *TAG = "board";
 #define EXP_REG_CFG 0x03
 #define EXP_LCD_CS  (1 << 0)
 #define EXP_LCD_RST (1 << 1)
+#define EXP_AMP_EN  (1 << 7)   /* NS4150B speaker amp enable (xiaozhi-esp32) */
 #define TOUCH_ADDR 0x38
 #define TOUCH_REG_TD_STATUS 0x02
 #define TOUCH_REG_P1 0x03       /* XH, XL, YH, YL; high nibble of XH/YH */
@@ -136,10 +143,10 @@ static esp_err_t expander_init(void)
     /* CS low (panel selected) and RST low, then release RST after 100 ms. */
     ESP_RETURN_ON_ERROR(reg_write(s_exp, EXP_REG_OUT, 0x00), TAG, "expander out");
     ESP_RETURN_ON_ERROR(reg_read(s_exp, EXP_REG_CFG, &cfg), TAG, "expander cfg");
-    ESP_RETURN_ON_ERROR(reg_write(s_exp, EXP_REG_CFG, cfg & ~(EXP_LCD_CS | EXP_LCD_RST)),
+    ESP_RETURN_ON_ERROR(reg_write(s_exp, EXP_REG_CFG, cfg & ~(EXP_LCD_CS | EXP_LCD_RST | EXP_AMP_EN)),
                         TAG, "expander dir");
     vTaskDelay(pdMS_TO_TICKS(100));
-    ESP_RETURN_ON_ERROR(reg_write(s_exp, EXP_REG_OUT, EXP_LCD_RST), TAG, "expander rst");
+    ESP_RETURN_ON_ERROR(reg_write(s_exp, EXP_REG_OUT, EXP_LCD_RST | EXP_AMP_EN), TAG, "expander rst");
     vTaskDelay(pdMS_TO_TICKS(120));
     return ESP_OK;
 }
@@ -168,19 +175,29 @@ static esp_err_t init(void)
     c.device_address = TOUCH_ADDR;
     ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(s_i2c, &c, &s_touch_dev), TAG, "touch i2c");
 
-    ESP_RETURN_ON_ERROR(pmic_init(), TAG, "pmic");
+    /* xiaozhi-esp32's order for this board: expander (panel CS/RST) first,
+     * then the PMIC rails. Some units come up with a lit backlight and no
+     * picture when the rails rise before the panel reset sequence. */
     ESP_RETURN_ON_ERROR(expander_init(), TAG, "expander");
+    ESP_RETURN_ON_ERROR(pmic_init(), TAG, "pmic");
+    vTaskDelay(pdMS_TO_TICKS(100));     /* let the panel rail settle */
 
     /* Battery and USB status through the shared AXP2101 reader, which takes
      * the chip from here. */
     i2c_master_bus_rm_device(s_pmic);
     s_pmic = NULL;
-    esp_err_t err = muse_pmu_init(s_i2c, false);
+    esp_err_t err = muse_pmu_init(s_i2c, true)   /* PWR click = photo */;
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "PMU unavailable (%s): no battery status", esp_err_to_name(err));
     }
     s_pmu = err == ESP_OK;
 
+#if CONFIG_MUSE_S3LCD35_CAMERA
+    s3lcd35_camera_register(s_i2c);
+#endif
+#if CONFIG_MUSE_S3LCD35_SDCARD
+    s3lcd35_sdcard_init();   /* lazy TF mount; failure is non-fatal */
+#endif
     return muse_gpio_button_init(&s_talk, TALK_GPIO);
 }
 
@@ -199,13 +216,15 @@ static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
     static bool down, gone;   /* a press ended as lost, its finger not yet read up */
     static lv_point_t point;
     static int failed;
-    uint8_t count = 0, p[4] = { 0 };
-    esp_err_t err = touch_read_regs(TOUCH_REG_TD_STATUS, &count, 1);
+    static int up_reads;      /* consecutive no-touch reads while down */
+    /* One transaction for status + first point: two separate reads can
+     * straddle a frame and report a flickering count mid-drag. */
+    uint8_t frame[5] = { 0 };
+    esp_err_t err = touch_read_regs(TOUCH_REG_TD_STATUS, frame, sizeof(frame));
+    uint8_t count = frame[0];
+    uint8_t *p = &frame[1];
     if (err == ESP_OK && (count & 0x0F) > 2) {
         err = ESP_ERR_INVALID_RESPONSE;   /* more points than the FT6336U has: a corrupt frame, a read that failed */
-    }
-    if (err == ESP_OK && (count & 0x0F) != 0) {
-        err = touch_read_regs(TOUCH_REG_P1, p, sizeof(p));
     }
     if (err != ESP_OK) {
         muse_input_touch_unread();   /* not read: neither a lift nor a touch for pairing's order; the press stays */
@@ -220,6 +239,14 @@ static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
     } else {
         failed = 0;
         gone = false;
+        /* Debounce the lift: a drag whose count flickers to zero for a
+         * sample or two stays down at the last point. */
+        if ((count & 0x0F) == 0 && down && ++up_reads < 4) {
+            data->point = point;
+            data->state = LV_INDEV_STATE_PRESSED;
+            return;
+        }
+        up_reads = 0;
         down = (count & 0x0F) != 0;
         if (down) {
             int rx = ((p[0] & 0x0F) << 8) | p[1];
@@ -227,7 +254,7 @@ static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
             /* Raw touch reports in the panel's portrait frame; map it into the
              * landscape view. Same transform xiaozhi-esp32 applies to this panel:
              * swap the axes, then mirror both. */
-            int x = LCD_H_RES - 1 - ry;
+            int x = ry;
             int y = LCD_V_RES - 1 - rx;
             if (x < 0) x = 0;
             else if (x > LCD_H_RES - 1) x = LCD_H_RES - 1;
@@ -298,10 +325,32 @@ static lv_display_t *display_start(lv_indev_t **touch)
     if (esp_lcd_new_panel_st7796(io, &panel_cfg, &s_panel) != ESP_OK) {
         return NULL;
     }
+    /* Hardware reset pulse now that the PMIC panel rail is up. The reset
+     * in init() can land before the rail settles on this unit, leaving a
+     * lit backlight and no picture. */
+    reg_write(s_exp, EXP_REG_OUT, EXP_AMP_EN);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    reg_write(s_exp, EXP_REG_OUT, EXP_LCD_RST | EXP_AMP_EN);
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_lcd_panel_reset(s_panel);       /* SWRESET, as xiaozhi-esp32 does */
     esp_lcd_panel_init(s_panel);
     esp_lcd_panel_invert_color(s_panel, true);
     esp_lcd_panel_swap_xy(s_panel, true);   /* landscape, as xiaozhi-esp32 does */
     esp_lcd_panel_disp_on_off(s_panel, true);
+    /* This unit stays blank if LVGL's first flush lands right after
+     * DISPON; a direct full-panel draw first (or the wait) wakes it. */
+    {
+        /* One line at a time: a full-width 32-line static buffer would
+         * take 30 KB of internal RAM the input task needs. */
+        static uint16_t red[LCD_H_RES];
+        for (size_t i = 0; i < sizeof(red) / sizeof(red[0]); i++) red[i] = 0x00F8;
+        for (int pass = 0; pass < 3; pass++) {
+            for (int y = 0; y < LCD_V_RES; y++) {
+                esp_lcd_panel_draw_bitmap(s_panel, 0, y, LCD_H_RES, y + 1, red);
+            }
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
 
     esp_lv_adapter_config_t adapter_cfg = ESP_LV_ADAPTER_DEFAULT_CONFIG();
     adapter_cfg.task_core_id = MUSE_UI_CORE;
@@ -411,6 +460,12 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
 
 static unsigned poll_buttons(void)
 {
+    static unsigned tick;
+    if (s_pmu && muse_pmu_key_due(&tick, 2)) {   /* PMU over I2C every 20 ms */
+        if (muse_pmu_poll_key() & MUSE_PMU_KEY_CLICK) {
+            s3lcd35_camera_pwr_photo();
+        }
+    }
     return muse_gpio_button_poll(&s_talk);
 }
 

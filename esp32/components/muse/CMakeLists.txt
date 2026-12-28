@@ -48,6 +48,7 @@ if(CONFIG_MUSE_ENABLED)
         "muse_voice.c"
         "muse_adpcm.c"
         "muse_settings.c"
+        "muse_history.c"
         "muse_text.c"
         "muse_lang.c")
     if(CONFIG_MUSE_GADGET_BLE_AUDIO)
@@ -110,6 +111,12 @@ if(CONFIG_MUSE_ENABLED)
     endif()
     if(CONFIG_MUSE_VOICE_SESSION)
         list(APPEND srcs "muse_chat.c" "muse_account_api.c" "muse_chat_session.cpp" "muse_options_json.c")
+        if(CONFIG_MUSE_TTS_GTRANSLATE)
+            list(APPEND srcs "muse_tts_gtranslate.c")   # spoken replies via Google Translate TTS (ko)
+        endif()
+        if(CONFIG_MUSE_TTS_EDGE)
+            list(APPEND srcs "muse_tts_edge.c")   # spoken replies via Edge TTS (ko-KR-SunHiNeural)
+        endif()
         list(APPEND embed "test_reply.mp3")   # muse_chat_mp3_selftest
         if(CONFIG_MUSE_RESEND_NOTES)
             list(APPEND srcs "muse_resend.c")   # when a note that didn't send goes again
@@ -332,6 +339,12 @@ if(CONFIG_MUSE_ENABLED)
         list(APPEND srcs "boards/board_waveshare_s3_lcd19.c")
     elseif(CONFIG_MUSE_BOARD_WAVESHARE_S3_LCD_35)
         list(APPEND srcs "boards/board_waveshare_s3_lcd_35.c")
+        if(CONFIG_MUSE_S3LCD35_CAMERA)
+            list(APPEND srcs "boards/s3lcd35_camera.c")
+        endif()
+        if(CONFIG_MUSE_S3LCD35_SDCARD)
+            list(APPEND srcs "boards/s3lcd35_sdcard.c")
+        endif()
     elseif(CONFIG_MUSE_BOARD_OPENGND_SKU01)
         list(APPEND srcs "boards/board_opengnd_sku01.c")
     endif()
@@ -407,7 +420,7 @@ endif()
 set(muse_priv_requires
     muse_restart secure_random
     esp_timer esp_driver_usb_serial_jtag esp_psram nvs_flash esp_pm esp_event esp_netif
-    bt esp-tls mbedtls esp_app_format esp_http_client network_proxy
+    bt esp-tls mbedtls esp_app_format esp_http_client esp_websocket_client network_proxy
     noise_core noise_device_key_auth minimp3 muse_vstream tinyh264 libvpx_vp8 muse_mirror muse_gadget_ble capabilities_registry
     esp_lcd esp_adc esp_driver_i2s esp_driver_ledc esp_driver_spi esp_driver_uart esp_wifi
     esp_driver_pcnt efuse bootloader_support app_update esp_partition esp_mm

@@ -562,7 +562,7 @@ menu "Muse"
 
     config MUSE_PHOTO_NOTES
         bool "Photo with voice notes"
-        depends on MUSE_WATCHER_CAMERA && MUSE_VOICE_SESSION
+        depends on (MUSE_WATCHER_CAMERA || MUSE_S3LCD35_CAMERA) && MUSE_VOICE_SESSION
         default y
         help
             Adds "Photo with voice notes" to Settings, off until the person
@@ -624,6 +624,61 @@ menu "Muse"
             module's flash fires when the sensor's auto exposure value is
             high. devices/sdkconfig.muse-esp-mosaico-camera turns it on with
             the sensors' settings.
+
+    # Always present in sdkconfig.json for the component manager manifest.
+    config MUSE_S3LCD35_CAMERA_DEPS
+        string
+        default "y" if MUSE_S3LCD35_CAMERA
+        default "n"
+
+    config MUSE_S3LCD35_CAMERA
+        bool "Waveshare S3 LCD 3.5 OV5640 camera capture"
+        depends on MUSE_BOARD_WAVESHARE_S3_LCD_35 && SPIRAM
+        default n
+        help
+            Enable the camera.capture Home Link command on the -C
+            variant's OV5640 (DVP): esp_video runs the sensor and
+            esp_new_jpeg compresses one UYVY frame per capture in
+            software. devices/sdkconfig.muse-waveshare-s3-lcd-35-camera
+            turns it on with the sensor's settings.
+
+    config MUSE_S3LCD35_SDCARD
+        bool "Waveshare S3 LCD 3.5 TF (microSD) card"
+        depends on MUSE_BOARD_WAVESHARE_S3_LCD_35 && SPIRAM
+        default n
+        help
+            Mount the TF slot (SDMMC 1-bit, CLK=GPIO11 CMD=GPIO10
+            D0=GPIO9) at /sdcard and expose sd.list/sd.read/sd.write/
+            sd.info commands. Card must be FAT32. Absence or mount
+            failure does not affect the rest of the board.
+            devices/sdkconfig.muse-s3lcd35-sdcard turns it on.
+
+    config MUSE_TTS_GTRANSLATE
+        bool "Speak replies with Google Translate TTS (Korean)"
+        depends on MUSE_VOICE_SESSION && SPIRAM
+        default n
+        help
+            Register a muse_tts.h provider that fetches each reply's
+            Korean speech as MP3 from Google Translate's unofficial
+            translate_tts endpoint (tl=ko) and plays it through the
+            session's decoder and speaker. The endpoint is unofficial
+            and can stop working at any time; failures fall back to
+            silent, reading-paced captions.
+            devices/sdkconfig.muse-tts-gtranslate turns it on.
+
+    config MUSE_TTS_EDGE
+        bool "Speak replies with Edge TTS (ko-KR-SunHiNeural)"
+        depends on MUSE_VOICE_SESSION && SPIRAM
+        default n
+        help
+            Register a muse_tts.h provider that speaks each reply in
+            Korean with Microsoft Edge's online read-aloud voice
+            (ko-KR-SunHiNeural) over a websocket to the unofficial
+            speech.platform.bing.com endpoint, falling back to Google
+            Translate TTS when Edge fails before any audio arrives.
+            Needs the system clock synced for the Sec-MS-GEC token.
+            devices/sdkconfig.muse-tts-edge turns it on. Takes
+            precedence over MUSE_TTS_GTRANSLATE when both are set.
 
     config MUSE_CJK_FONT
         bool "Show Chinese, Japanese and Korean in captions"

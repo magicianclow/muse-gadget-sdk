@@ -639,6 +639,19 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames)
 
 esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
 {
+    {
+        static int64_t last_log;
+        int64_t now = esp_timer_get_time();
+        if (now - last_log > 1000000) {
+            last_log = now;
+            int peak = 0;
+            for (size_t i = 0; i < frames; i++) {
+                int v = mono[i] < 0 ? -mono[i] : mono[i];
+                if (v > peak) peak = v;
+            }
+            ESP_LOGI(TAG, "pre-chain PCM peak %d (chain %p)", peak, (void *)s_chain);
+        }
+    }
     if (!s_chain || !frames) {
         return muse_audio_write_chained(mono, frames);
     }
@@ -677,6 +690,20 @@ void muse_audio_write_drop(void)
 
 esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
 {
+    /* Diagnostic: peak level of reply PCM reaching the speaker path. */
+    {
+        static int64_t last_log;
+        int64_t now = esp_timer_get_time();
+        if (now - last_log > 1000000) {
+            last_log = now;
+            int peak = 0;
+            for (size_t i = 0; i < frames; i++) {
+                int v = mono[i] < 0 ? -mono[i] : mono[i];
+                if (v > peak) peak = v;
+            }
+            ESP_LOGI(TAG, "reply PCM peak %d (frames %u)", peak, (unsigned)frames);
+        }
+    }
     bool mirror_only = muse_mirror_audio_playback(mono, frames);
     if (muse_board->mic_init) {
         (void)mono;

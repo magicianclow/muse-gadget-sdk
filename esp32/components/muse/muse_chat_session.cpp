@@ -88,6 +88,7 @@ extern "C" {
 #include "muse_chat_priv.h"
 #include "muse_options.h"
 #include "muse_tts.h"
+#include "muse_history.h"
 #include "sdkconfig.h"
 #if CONFIG_MUSE_DICTATION_FIELD
 #include "muse_link.h"
@@ -2778,6 +2779,13 @@ static void message_done(int i, const char *final_text, bool row = false)
         free(visible);
     }
 #endif
+    if (strcmp(m.id, "local-notice")) {
+        const char *hist = final_text && final_text[0] ? final_text
+            : m.len && s_turn.texts ? s_turn.texts + i * TEXT_MAX : nullptr;
+        if (hist && hist[0]) {
+            muse_history_add(hist);
+        }
+    }
     if (s_turn.text) {
         /* The whole text if the pieces didn't add up to it (a line skipped, say): the reader uses it instead. */
         size_t n = m.console_bytes;
@@ -5643,6 +5651,169 @@ extern "C" size_t muse_chat_mp3_decode(const uint8_t *mp3, size_t len, size_t ma
     if (truncated) {
         *truncated = d.truncated;
     }
+    return d.n;
+}
+
+/* Streaming decode for a file read in pieces: decoder and resampler state
+ * persist across calls and a trailing partial frame is left unconsumed, so
+ * piece boundaries neither drop nor repeat a frame (sd.play). */
+struct muse_mp3_stream {
+    mp3dec_t dec;
+    resampler_t rs;
+    int rate;
+    size_t skip; /* ID3v2 tag bytes still to skip at the file's start */
+    bool started;
+    int16_t *pcm;   /* one frame, as decoded */
+    int16_t *frame; /* one frame resampled to MIC_RATE */
+};
+
+extern "C" muse_mp3_stream_t *muse_chat_mp3_stream_new(void)
+{
+    muse_mp3_stream_t *s = (muse_mp3_stream_t *)psram_alloc(sizeof(*s));
+    if (!s) {
+        return nullptr;
+    }
+    memset(s, 0, sizeof(*s));
+    s->pcm = (int16_t *)psram_alloc(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t));
+    s->frame = (int16_t *)psram_alloc((MINIMP3_MAX_SAMPLES_PER_FRAME + 2) * sizeof(int16_t));
+    if (!s->pcm || !s->frame) {
+        muse_chat_mp3_stream_free(s);
+        return nullptr;
+    }
+    mp3dec_init(&s->dec);
+    return s;
+}
+
+extern "C" void muse_chat_mp3_stream_free(muse_mp3_stream_t *s)
+{
+    if (!s) {
+        return;
+    }
+    free(s->pcm);
+    free(s->frame);
+    free(s);
+}
+
+static size_t mp3_stream_decode_buf(muse_mp3_stream_t *s, const uint8_t *mp3, size_t len, bool final, size_t cap,
+                                    int16_t **pcm_out, size_t *consumed)
+{
+    *pcm_out = nullptr;
+    *consumed = 0;
+    if (cap > SIZE_MAX / sizeof(int16_t)) {
+        return 0;
+    }
+    int16_t *out = (int16_t *)psram_alloc((cap ? cap : 1) * sizeof(int16_t));
+    if (!out) {
+        return 0;
+    }
+    size_t off = 0, n = 0;
+    int frames = 0;
+    if (!s->started) {
+        if (len < 10 && !final) {
+            *pcm_out = out; /* too little to tell an ID3v2 tag from a frame yet */
+            return 0;
+        }
+        s->started = true;
+        if (len >= 10 && !memcmp(mp3, "ID3", 3) && mp3[3] >= 2 && mp3[3] <= 4 && !mp3[4] &&
+            !((mp3[6] | mp3[7] | mp3[8] | mp3[9]) & 0x80)) {
+            s->skip = 10 + ((size_t)mp3[6] << 21 | (size_t)mp3[7] << 14 | (size_t)mp3[8] << 7 | mp3[9]) +
+                      (mp3[3] == 4 && (mp3[5] & 0x10) ? 10 : 0);
+        }
+    }
+    if (s->skip) {
+        size_t take = s->skip < len ? s->skip : len;
+        off += take;
+        s->skip -= take;
+        if (s->skip) {
+            *consumed = off;
+            *pcm_out = out;
+            return 0;
+        }
+    }
+    /* As in decode(): minimp3 only takes a frame once it can see the next
+     * one's header, so until the file ends leave the last MP3_HOLD bytes
+     * unconsumed for the next piece to complete. */
+    size_t hold = final ? 0 : MP3_HOLD;
+    int64_t t0 = now_us(), slice = t0;
+    while (len - off > hold && cap - n >= 2048) {
+        int64_t now = now_us();
+        if (now - slice >= MP3_DECODE_SLICE_US) {
+            vTaskDelay(1);
+            slice = now_us();
+        }
+        mp3dec_frame_info_t info;
+        int samples = mp3dec_decode_frame(&s->dec, mp3 + off, (int)(len - off), s->pcm, &info);
+        if (!info.frame_bytes) {
+            break;
+        }
+        off += info.frame_bytes;
+        if (!samples || info.hz == 8000) {
+            continue;
+        }
+        frames++;
+        if (info.channels == 2) {
+            for (int k = 0; k < samples; k++) {
+                s->pcm[k] = (s->pcm[2 * k] + s->pcm[2 * k + 1]) / 2;
+            }
+        }
+        if (s->rate != info.hz) {
+            s->rate = info.hz;
+            resampler_init(&s->rs, info.hz, MIC_RATE);
+        }
+        size_t got = resample(&s->rs, s->pcm, samples, s->frame);
+        if (got > cap - n) {
+            got = cap - n; /* cannot happen: the room check above covers a frame */
+        }
+        memcpy(out + n, s->frame, got * sizeof(int16_t));
+        n += got;
+    }
+    ESP_LOGI(TAG, "mp3 stream decode: %u of %u bytes, %d frames at %d Hz -> %u samples (%.2f s) in %lld ms",
+             (unsigned)off, (unsigned)len, frames, s->rate, (unsigned)n, n / (double)MIC_RATE,
+             (now_us() - t0) / 1000);
+    if (n && n < cap) {
+        int16_t *fit = (int16_t *)heap_caps_realloc(out, n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (fit) {
+            out = fit;
+        }
+    }
+    *consumed = off;
+    *pcm_out = out;
+    return n;
+}
+
+struct stream_decode_t {
+    TaskHandle_t caller;
+    muse_mp3_stream_t *stream;
+    const uint8_t *mp3;
+    size_t len, cap, consumed, n;
+    bool final;
+    int16_t *pcm;
+};
+
+extern "C" size_t muse_chat_mp3_stream_decode(muse_mp3_stream_t *stream, const uint8_t *mp3, size_t len, bool final,
+                                              size_t max_frames, int16_t **pcm_out, size_t *consumed)
+{
+    *pcm_out = nullptr;
+    *consumed = 0;
+    if (!stream) {
+        return 0;
+    }
+    stream_decode_t d = { xTaskGetCurrentTaskHandle(), stream, mp3, len, max_frames, 0, 0, final, nullptr };
+    auto body = [](void *arg) {
+        auto *d = (stream_decode_t *)arg;
+        d->n = mp3_stream_decode_buf(d->stream, d->mp3, d->len, d->final, d->cap, &d->pcm, &d->consumed);
+        xTaskNotifyGive(d->caller);
+        vTaskSuspend(NULL);
+    };
+    TaskHandle_t task;
+    if (xTaskCreatePinnedToCoreWithCaps(body, "mp3_stream", 32 * 1024, &d, MP3_DECODE_PRIORITY, &task, 0,
+                                        MALLOC_CAP_SPIRAM) != pdPASS) {
+        return 0;
+    }
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    vTaskDeleteWithCaps(task);
+    *pcm_out = d.pcm;
+    *consumed = d.consumed;
     return d.n;
 }
 

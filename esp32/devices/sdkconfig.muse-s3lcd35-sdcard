@@ -1,0 +1,13 @@
+# TF (microSD) card on the Waveshare S3 LCD 3.5: SDMMC 1-bit at /sdcard.
+CONFIG_MUSE_S3LCD35_SDCARD=y
+# Long file names on heap (SPIRAM-preferred malloc), not static internal RAM.
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=255
+# FATFS sector buffers are resident per volume/file; 512 is the card's
+# native sector and a quarter of the 4096 default.
+CONFIG_FATFS_SECTOR_512=y
+# CONFIG_FATFS_SECTOR_4096 is not set
+# DVP DMA bounce buffer 8K -> 12K: half-buffer chunks 4000 -> 6000 bytes,
+# half again as much time between chunk interrupts for the copy task.
+# The capture-time SD unmount returns the internal RAM this needs.
+CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE=12288
