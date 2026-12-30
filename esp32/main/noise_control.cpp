@@ -2496,7 +2496,7 @@ static char *build_register_json(void) {
     muse_apps_advertise(commands);   // app.run and app.stop
 #endif
 
-#if CONFIG_HOMEHUB_VOICE
+#if CONFIG_HOMEHUB_VOICE || CONFIG_MUSE_ENABLED
     cJSON *volume_optional = cJSON_CreateObject();
     cJSON *volume_param = cJSON_CreateObject();
     cJSON_AddStringToObject(volume_param, "type", "integer");
@@ -2611,6 +2611,26 @@ static char *build_register_json(void) {
                     "switch chats.",
                     switch_required, nullptr);
     }
+#if CONFIG_MUSE_ENABLED && CONFIG_MUSE_SOUND_PLAY
+    {
+        cJSON *speak_required = cJSON_CreateObject();
+        cJSON_AddItemToObject(speak_required, "text",
+                              string_param("text to caption and speak on the gadget (max 1200 bytes)"));
+        cJSON *speak_optional = cJSON_CreateObject();
+        cJSON_AddItemToObject(speak_optional, "wait_ms",
+                              int_param("wait up to this long (max 20000) for the gadget to become READY; default 0 = refuse if busy"));
+        add_command(commands, "speak.push",
+                    "Speak text on this gadget outside a voice turn: captions it and plays it "
+                    "through the gadget's TTS voice. Only while the gadget is READY/idle; "
+                    "refused with not_ready while a turn or sound is active (pass wait_ms to "
+                    "wait for idle instead). If muted (speaker off or volume 0) the text is "
+                    "still captioned and recorded, without voice; the result payload says "
+                    "muted:true. Use to deliver a reply that missed the gadget "
+                    "because its voice turn had already ended.",
+                    speak_required, speak_optional);
+        cJSON_AddNumberToObject(cJSON_GetObjectItem(commands, "speak.push"), "timeout_ms", 90000);
+    }
+#endif
     {
         cJSON *push_required = cJSON_CreateObject();
         cJSON_AddItemToObject(push_required, "text",

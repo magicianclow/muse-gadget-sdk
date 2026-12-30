@@ -75,6 +75,10 @@ typedef struct {
  * must stay valid for the life of the program. */
 void muse_tts_set_provider(const muse_tts_provider_t *provider);
 
+/* The registered provider, or NULL. For speaking outside a voice turn
+ * (speak.push): the caller must make sure no turn is using it. */
+const muse_tts_provider_t *muse_tts_provider(void);
+
 #ifdef __cplusplus
 }
 #endif

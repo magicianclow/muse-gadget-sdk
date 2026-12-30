@@ -31,6 +31,7 @@
 #include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_codec_dev_defaults.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
@@ -341,20 +342,31 @@ static lv_display_t *display_start(lv_indev_t **touch)
      * DISPON; a direct full-panel draw first (or the wait) wakes it. */
     {
         /* One line at a time: a full-width 32-line static buffer would
-         * take 30 KB of internal RAM the input task needs. */
-        static uint16_t red[LCD_H_RES];
-        for (size_t i = 0; i < sizeof(red) / sizeof(red[0]); i++) red[i] = 0x00F8;
-        for (int pass = 0; pass < 3; pass++) {
-            for (int y = 0; y < LCD_V_RES; y++) {
-                esp_lcd_panel_draw_bitmap(s_panel, 0, y, LCD_H_RES, y + 1, red);
+         * take 30 KB of internal RAM the input task needs. Boot-only, so
+         * allocate from PSRAM and free it instead of a static internal
+         * .bss array that stays resident forever. SPI DMA reads PSRAM
+         * directly on this board (psram_dma_direct). */
+        uint16_t *red = heap_caps_malloc(LCD_H_RES * sizeof(uint16_t),
+                                         MALLOC_CAP_SPIRAM);
+        if (red) {
+            for (int i = 0; i < LCD_H_RES; i++) red[i] = 0x00F8;
+            for (int pass = 0; pass < 3; pass++) {
+                for (int y = 0; y < LCD_V_RES; y++) {
+                    esp_lcd_panel_draw_bitmap(s_panel, 0, y, LCD_H_RES, y + 1, red);
+                }
+                vTaskDelay(pdMS_TO_TICKS(1000));
             }
-            vTaskDelay(pdMS_TO_TICKS(1000));
+            heap_caps_free(red);
         }
     }
 
     esp_lv_adapter_config_t adapter_cfg = ESP_LV_ADAPTER_DEFAULT_CONFIG();
     adapter_cfg.task_core_id = MUSE_UI_CORE;
     adapter_cfg.task_priority = MUSE_UI_PRIORITY;
+    /* LVGL task stack (8 KB) in PSRAM: internal RAM is the bottleneck
+     * (camera DVP DMA needs an 8000-byte contiguous block). The adapter
+     * falls back to internal RAM if the PSRAM allocation fails. */
+    adapter_cfg.stack_in_psram = true;
     if (esp_lv_adapter_init(&adapter_cfg) != ESP_OK) {
         return NULL;
     }

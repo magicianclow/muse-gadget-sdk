@@ -7,7 +7,21 @@ CONFIG_FATFS_MAX_LFN=255
 # native sector and a quarter of the 4096 default.
 CONFIG_FATFS_SECTOR_512=y
 # CONFIG_FATFS_SECTOR_4096 is not set
-# DVP DMA bounce buffer 8K -> 12K: half-buffer chunks 4000 -> 6000 bytes,
-# half again as much time between chunk interrupts for the copy task.
-# The capture-time SD unmount returns the internal RAM this needs.
-CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE=12288
+# DVP DMA bounce buffer: the driver allocates this as ONE contiguous
+# internal-RAM block (half-buffer chunk = size/2 rounded down to a frame
+# divisor: 8192 -> 4000-byte chunks, 8000-byte block). 12288 needs a
+# 12000-byte block, which no longer fits the largest free internal block
+# (~10752 with the avatar pack resident, even after the capture-time
+# avatar yield + SD unmount): STREAMON fails with "no mem for CAM DVP
+# DMA receive buffer". 8192 is the value capture worked with before SD.
+CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE=8192
+# Internal RAM is the bottleneck (capture needs an 8000-byte contiguous
+# DMA block; TTS websocket task creation has failed for lack of it).
+# Both switches are designed for PSRAM-XIP boards like this one:
+# long-lived app task stacks (Noise 12K + keeper 6K + tunnel TX 4K)
+# and setup/helper task stacks move to PSRAM, TCBs stay internal.
+CONFIG_MUSE_STACKS_IN_PSRAM=y
+CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y
+# LVGL software-draw threads: 2 units x 8192 internal by default.
+# 5120 matches other boards' overlays and frees 6 KB internal.
+CONFIG_LV_DRAW_THREAD_STACK_SIZE=5120

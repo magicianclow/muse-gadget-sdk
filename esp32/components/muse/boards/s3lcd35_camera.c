@@ -48,8 +48,12 @@
 #include "muse_chat.h"
 #include "muse_audio.h"
 #include "muse_state.h"
+#include "muse_voice.h"
 #if CONFIG_MUSE_S3LCD35_SDCARD
 #include "s3lcd35_sdcard.h"
+#endif
+#if CONFIG_MUSE_AVATAR_ANIMATIONS
+#include "muse_avatar_motion.h"
 #endif
 
 static const gpio_num_t DATA[8] = {
@@ -76,7 +80,16 @@ static const gpio_num_t DATA[8] = {
 /* The JPEG has to fit in this: a 380 KB one, about 510 KB as base64, made
  * Muse time out (see mosaico_camera.c). */
 #define JPEG_MAX_BYTES (150 * 1024)
-static const int QUALITIES[] = { 90, 80, 70, 60, 50, 40, 30, 20 };
+/* Output buffer, allocated AFTER the frame buffer: during a voice turn
+ * the largest PSRAM block is ~950 KB-1.01 MB and the 960 KB frame buffer
+ * nearly fills it, so preallocating the JPEG buffer first (214 KB) made
+ * REQBUFS fail, while allocating 214 KB after the frame also failed
+ * (only ~192 KB contiguous left). 160 KB fits after the frame with
+ * margin, still covers the 150 KB cap plus overshoot detection, and
+ * real JPEGs here run 60-92 KB. If even that does not fit, smaller
+ * buffers are tried and the acceptance cap shrinks with them. */
+#define JPEG_BUF_BYTES (160 * 1024)
+static const int QUALITIES[] = { 90, 80, 70, 60, 50, 40, 30, 20, 15, 10 };
 
 static const char *TAG = "s3lcd35.camera";
 static i2c_master_bus_handle_t s_bus;
@@ -136,7 +149,7 @@ static void brighten_aec(void)
     ESP_LOGI(TAG, "AEC target raised");
 }
 
-static esp_err_t open_camera(void)
+static esp_err_t open_camera(int want_w, int want_h)
 {
     esp_video_init_dvp_config_t dvp = {
         .sccb_config = { .init_sccb = false, .i2c_handle = s_bus, .freq = 100000 },
@@ -167,6 +180,10 @@ static esp_err_t open_camera(void)
     ESP_GOTO_ON_FALSE(ioctl(s_fd, VIDIOC_S_DQBUF_TIMEOUT, &wait) == 0, ESP_FAIL, fail, TAG, "DQBUF timeout");
     ESP_GOTO_ON_FALSE(ioctl(s_fd, VIDIOC_G_FMT, &fmt) == 0, ESP_FAIL, fail, TAG, "G_FMT");
     fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
+    if (want_w > 0 && want_h > 0) {
+        fmt.fmt.pix.width = want_w;
+        fmt.fmt.pix.height = want_h;
+    }
     ESP_GOTO_ON_FALSE(ioctl(s_fd, VIDIOC_S_FMT, &fmt) == 0, ESP_FAIL, fail, TAG, "S_FMT");
     ESP_GOTO_ON_FALSE(fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_YUYV && fmt.fmt.pix.width % 2 == 0,
                       ESP_ERR_NOT_SUPPORTED, fail, TAG, "no YUYV");
@@ -284,7 +301,14 @@ static uint8_t *rotate_frame(const uint8_t *yuyv, int out_w, int out_h)
 static esp_err_t encode_rotated(uint8_t *rot, int out_w, int out_h, uint8_t **jpeg, uint32_t *len)
 {
     size_t in_len = (size_t)out_w * out_h * 2;
-    *jpeg = heap_caps_malloc(JPEG_MAX_BYTES + 64 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    /* esp_new_jpeg does not honour outbuf_size: on device it wrote
+     * 103077 bytes into a 96 KB buffer and corrupted the heap. Give
+     * it guard space past the size we pass, and detect oversize
+     * from out_len instead of trusting the bound. */
+    *jpeg = heap_caps_malloc(JPEG_BUF_BYTES + 64 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!*jpeg) {
+        *jpeg = heap_caps_malloc(JPEG_BUF_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
     if (!*jpeg) {
         return ESP_ERR_NO_MEM;
     }
@@ -302,12 +326,13 @@ static esp_err_t encode_rotated(uint8_t *rot, int out_w, int out_h, uint8_t **jp
             break;
         }
         int out_len = 0;
-        jpeg_error_t e = jpeg_enc_process(enc, rot, (int)in_len, *jpeg, JPEG_MAX_BYTES + 64 * 1024, &out_len);
+        jpeg_error_t e = jpeg_enc_process(enc, rot, (int)in_len, *jpeg, JPEG_BUF_BYTES, &out_len);
         jpeg_enc_close(enc);
         if (e != JPEG_ERR_OK) {
-            ESP_LOGE(TAG, "JPEG encode quality %d: %d", QUALITIES[i], (int)e);
-            err = ESP_FAIL;
-            break;
+            ESP_LOGW(TAG, "JPEG encode quality %d: %d (oversize?), retry lower",
+                     QUALITIES[i], (int)e);
+            err = ESP_ERR_INVALID_SIZE;
+            continue;
         }
         *len = out_len;
         ESP_LOGI(TAG, "JPEG quality %d: %u bytes", QUALITIES[i], (unsigned)*len);
@@ -315,6 +340,183 @@ static esp_err_t encode_rotated(uint8_t *rot, int out_w, int out_h, uint8_t **jp
             err = ESP_OK;
             break;
         }
+    }
+    return err;
+}
+
+/* One rotated output row (same mapping as rotate_frame). */
+static void rotate_row(const uint8_t *yuyv, int out_w, int out_h, int oy, uint8_t *orow)
+{
+    int ry = oy * s_w / out_h;
+    for (int ox = 0; ox < out_w; ox += 2) {
+        int rx0 = ox * s_h / out_w;
+        int rx1 = (ox + 1) * s_h / out_w;
+        const uint8_t *a = yuyv + ((size_t)rx0 * s_w + (s_w - 1 - ry)) * 2;
+        const uint8_t *b = yuyv + ((size_t)rx1 * s_w + (s_w - 1 - ry)) * 2;
+        const uint8_t *pa = a - ((s_w - 1 - ry) % 2) * 2;
+        const uint8_t *pb = b - ((s_w - 1 - ry) % 2) * 2;
+        uint8_t *o = orow + ox * 2;
+        o[0] = a[0];
+        o[1] = (uint8_t)((pa[1] + pb[1]) / 2);
+        o[2] = b[0];
+        o[3] = (uint8_t)((pa[3] + pb[3]) / 2);
+    }
+}
+
+/* Rotate+encode straight from the frame buffer in encoder blocks, so no
+ * second full-frame buffer is needed. The old path allocated a 960 KB
+ * (full-res) or 614 KB (480x640 fallback) rotated copy beside the 960 KB
+ * frame buffer; during a voice turn only ~645 KB of PSRAM is free and
+ * fragmented, so both allocations failed with ESP_ERR_NO_MEM even though
+ * the avatar had yielded. Here the extra cost is the JPEG buffer plus
+ * one encoder block and one output row. The camera must be stopped
+ * (STREAMOFF) but not closed while this runs. */
+/* The JPEG buffer is allocated here, after the frame buffer exists
+ * (see JPEG_BUF_BYTES): frame first is the only order that works in a
+ * voice turn, and the buffer is sized to the ~192 KB contiguous block
+ * the frame leaves behind. Ownership of *jpeg passes to the caller. */
+static esp_err_t encode_from_frame(const uint8_t *yuyv, int out_w, int out_h,
+                                   uint8_t **jpeg, uint32_t *len)
+{
+    size_t in_len = (size_t)out_w * out_h * 2;
+    size_t row_len = (size_t)out_w * 2;
+    static const int buf_sizes[] = { JPEG_BUF_BYTES, 128 * 1024, 96 * 1024,
+                                     80 * 1024, 64 * 1024, 48 * 1024 };
+    int jpeg_cap = 0;
+    *jpeg = NULL;
+    for (size_t i = 0; i < sizeof(buf_sizes) / sizeof(buf_sizes[0]) && !*jpeg; i++) {
+        *jpeg = heap_caps_malloc(buf_sizes[i], MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (*jpeg) {
+            jpeg_cap = buf_sizes[i];
+        }
+    }
+    if (!*jpeg) {
+        ESP_LOGE(TAG, "encode alloc jpeg failed psram_free=%u largest=%u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        return ESP_ERR_NO_MEM;
+    }
+    /* esp_new_jpeg does not honour outbuf_size: on device a q90
+     * encode wrote 103077 bytes into the 96 KB buffer, corrupting
+     * heap metadata; the next heap_caps_get_largest_free_block()
+     * panicked in tlsf_walk_pool. So the last 16 KB of the
+     * allocation is guard space the encoder may spill into, the
+     * acceptance cap sits below it, feeding aborts as soon as the
+     * cumulative out_len crosses the cap (per-block output is a
+     * few KB, well inside the guard), and small buffers start at
+     * a lower quality so the first pass is unlikely to spill. */
+    int alloc_cap = jpeg_cap;
+    jpeg_cap -= 16 * 1024;
+    int accept_cap = jpeg_cap;
+    if (accept_cap > JPEG_MAX_BYTES) {
+        accept_cap = JPEG_MAX_BYTES;
+    }
+    /* Guard included: a 64 KB alloc accepts 48 KB at q50, a 48 KB
+     * alloc accepts 32 KB at q40 (oversize abort steps down to q10).
+     * Seen on device: largest=83968 after the frame, so the 96 KB
+     * floor still failed; 80 KB fits that block. */
+    int q_start = alloc_cap >= JPEG_BUF_BYTES ? 0
+                : alloc_cap >= 128 * 1024 ? 1
+                : alloc_cap >= 96 * 1024 ? 2
+                : alloc_cap >= 80 * 1024 ? 3
+                : alloc_cap >= 64 * 1024 ? 4 : 5;
+    uint8_t *row = heap_caps_malloc(row_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!row) {
+        ESP_LOGE(TAG, "encode alloc row failed psram_free=%u largest=%u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        free(*jpeg);
+        *jpeg = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t err = ESP_ERR_INVALID_SIZE;
+    for (int i = q_start; i < sizeof(QUALITIES) / sizeof(QUALITIES[0]); i++) {
+        jpeg_enc_config_t cfg = DEFAULT_JPEG_ENC_CONFIG();
+        cfg.width = out_w;
+        cfg.height = out_h;
+        cfg.src_type = JPEG_PIXEL_FORMAT_YCbYCr;
+        cfg.subsampling = JPEG_SUBSAMPLE_422;
+        cfg.quality = QUALITIES[i];
+        jpeg_enc_handle_t enc = NULL;
+        if (jpeg_enc_open(&cfg, &enc) != JPEG_ERR_OK) {
+            err = ESP_FAIL;
+            break;
+        }
+        int block = jpeg_enc_get_block_size(enc);
+        /* No heap walk here: this log runs between quality passes,
+         * exactly where a spilled encode would have corrupted the
+         * heap and turned the diagnostic into the panic. */
+        ESP_LOGI(TAG, "block encode %dx%d block=%d cap=%d accept=%d",
+                 out_w, out_h, block, jpeg_cap, accept_cap);
+        uint8_t *blk = block > 0
+            ? heap_caps_aligned_alloc(16, block, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+            : NULL;
+        if (!blk) {
+            ESP_LOGE(TAG, "block alloc %d failed psram_free=%u largest=%u",
+                     block, (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+            jpeg_enc_close(enc);
+            err = ESP_ERR_NO_MEM;
+            break;
+        }
+        /* Feed the rotated image sequentially, generating rows on demand. */
+        size_t fed = 0;
+        int oy = 0;
+        size_t row_off = row_len;   /* forces first row generation */
+        jpeg_error_t e = JPEG_ERR_OK;
+        int out_len = 0;
+        while (fed < in_len) {
+            size_t chunk = in_len - fed < (size_t)block ? in_len - fed : (size_t)block;
+            size_t filled = 0;
+            while (filled < chunk) {
+                if (row_off >= row_len) {
+                    rotate_row(yuyv, out_w, out_h, oy++, row);
+                    row_off = 0;
+                }
+                size_t n = row_len - row_off < chunk - filled
+                         ? row_len - row_off : chunk - filled;
+                memcpy(blk + filled, row + row_off, n);
+                filled += n;
+                row_off += n;
+            }
+            e = jpeg_enc_process_with_block(enc, blk, (int)chunk, *jpeg,
+                                            jpeg_cap, &out_len);
+            if (e < JPEG_ERR_OK) {
+                break;
+            }
+            fed += chunk;
+            if (out_len > accept_cap && fed < in_len) {
+                /* Already over the cap with input left: stop feeding
+                 * before the spill reaches past the guard space. */
+                ESP_LOGW(TAG, "JPEG oversize abort q%d out=%d cap=%d fed=%u/%u",
+                         QUALITIES[i], out_len, accept_cap,
+                         (unsigned)fed, (unsigned)in_len);
+                e = JPEG_ERR_FAIL;
+                break;
+            }
+        }
+        free(blk);
+        jpeg_enc_close(enc);
+        if (e < JPEG_ERR_OK) {
+            /* Output did not fit the buffer at this quality: that is
+             * an oversize result, not a dead encoder. Step down. */
+            ESP_LOGW(TAG, "JPEG block encode quality %d: %d (oversize?), retry lower",
+                     QUALITIES[i], (int)e);
+            err = ESP_ERR_INVALID_SIZE;
+            continue;
+        }
+        *len = out_len;
+        ESP_LOGI(TAG, "JPEG quality %d: %u bytes (cap %d)", QUALITIES[i],
+                 (unsigned)*len, accept_cap);
+        if ((int)*len <= accept_cap) {
+            err = ESP_OK;
+            break;
+        }
+    }
+    free(row);
+    if (err != ESP_OK) {
+        free(*jpeg);
+        *jpeg = NULL;
     }
     return err;
 }
@@ -332,7 +534,20 @@ static esp_err_t capture_inner(camera_frame_t *out)
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-    ESP_RETURN_ON_ERROR(open_camera(), TAG, "open");
+    /* Frame buffer first (see JPEG_BUF_BYTES). If the 960 KB frame
+     * does not fit the largest contiguous block a voice turn leaves
+     * (~950 KB worst case), fall back to a 640x480 sensor format
+     * (614 KB frame, 480x640 photo) instead of failing outright. */
+    esp_err_t open_err = open_camera(0, 0);
+    if (open_err != ESP_OK && !s_stuck) {
+        ESP_LOGW(TAG, "open 800x600 failed (%s), retry 640x480 psram largest=%u",
+                 esp_err_to_name(open_err),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        open_err = open_camera(640, 480);
+    }
+    if (open_err != ESP_OK) {
+        return open_err;
+    }
     brighten_aec();
     /* Muse can ask for a photo at any time: wake the screen and say so. */
     muse_state_set_asleep(false);
@@ -342,11 +557,10 @@ static esp_err_t capture_inner(camera_frame_t *out)
         struct v4l2_buffer b = { .type = type, .memory = V4L2_MEMORY_MMAP, .index = i };
         err = ioctl(s_fd, VIDIOC_QBUF, &b) == 0 ? ESP_OK : ESP_FAIL;
     }
-    int out_w = s_h;   /* always try full res; rotate falls back if no room */
+    int out_w = s_h;   /* 600x800: proven on device with block encode */
     int out_h = s_w;
     bool streaming = err == ESP_OK && ioctl(s_fd, VIDIOC_STREAMON, &type) == 0;
     uint8_t *jpeg = NULL;
-    uint8_t *rot = NULL;
     uint32_t len = 0;
     if (!streaming) {
         err = ESP_FAIL;
@@ -358,30 +572,40 @@ static esp_err_t capture_inner(camera_frame_t *out)
         vTaskDelay(pdMS_TO_TICKS(1500));
         struct v4l2_buffer b = { .type = type, .memory = V4L2_MEMORY_MMAP };
         err = grab(&b);
-        if (err == ESP_OK) {
-            rot = rotate_frame(s_buf[b.index], out_w, out_h);
-            if (!rot && out_w != OUT_W) {
-                ESP_LOGW(TAG, "full-res buffer failed, falling back to %dx%d", OUT_W, OUT_H);
-                out_w = OUT_W;
-                out_h = OUT_H;
-                rot = rotate_frame(s_buf[b.index], out_w, out_h);
-            }
-            if (!rot) {
-                err = ESP_ERR_NO_MEM;
-            }
-        }
         if (ioctl(s_fd, VIDIOC_STREAMOFF, &type) != 0 && ioctl(s_fd, VIDIOC_STREAMOFF, &type) != 0) {
             s_stuck = true;
             err = ESP_ERR_INVALID_RESPONSE;
+        }
+        if (err == ESP_OK && !s_stuck) {
+            /* Encode from the still-mapped frame buffer, block by block;
+             * only then close the camera and release the 960 KB. */
+            err = encode_from_frame(s_buf[b.index], out_w, out_h, &jpeg, &len);
+            if (err != ESP_OK) {
+                /* Smaller block encode before the whole-buffer path:
+                 * rotate_row scales, so this needs no extra buffer. */
+                ESP_LOGW(TAG, "block encode %dx%d failed (%s), retry %dx%d",
+                         out_w, out_h, esp_err_to_name(err), OUT_W, OUT_H);
+                out_w = OUT_W;
+                out_h = OUT_H;
+                err = encode_from_frame(s_buf[b.index], out_w, out_h, &jpeg, &len);
+            }
+            if (err == ESP_FAIL) {
+                /* Block API refused: old whole-buffer path as a last
+                 * resort (works when PSRAM is plentiful, e.g. PWR). */
+                uint8_t *rot = rotate_frame(s_buf[b.index], OUT_W, OUT_H);
+                jpeg = NULL;
+                if (rot) {
+                    out_w = OUT_W;
+                    out_h = OUT_H;
+                    err = encode_rotated(rot, out_w, out_h, &jpeg, &len);
+                    free(rot);
+                }
+            }
         }
     }
     if (!s_stuck) {
         close_camera();
     }
-    if (err == ESP_OK) {
-        err = encode_rotated(rot, out_w, out_h, &jpeg, &len);
-    }
-    free(rot);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "capture failed: %s", esp_err_to_name(err));
         free(jpeg);
@@ -440,7 +664,7 @@ void s3lcd35_camera_register(i2c_master_bus_handle_t bus)
     camera_register(&s_driver);
 }
 
-bool s3lcd35_camera_capture(char **jpeg_base64, const char **error)
+static bool capture_base64(char **jpeg_base64, const char **error)
 {
     *jpeg_base64 = NULL;
     camera_frame_t frame;
@@ -466,6 +690,78 @@ bool s3lcd35_camera_capture(char **jpeg_base64, const char **error)
     camera_release(&frame);
     *error = *jpeg_base64 ? NULL : "camera memory allocation failed";
     return *jpeg_base64 != NULL;
+}
+
+/* Both capture paths (camera.capture and the PWR photo) come through here.
+ * The avatar clip worker holds a 6 KiB internal-RAM stack plus the pack,
+ * decoder and frames in PSRAM, and this board's capture allocations sit
+ * right at the internal-RAM edge, so stop the worker for the duration;
+ * the UI tick restarts it once the yield lifts. The published frame is
+ * kept on purpose: dropping it makes the UI fall back to the built-in
+ * pixel avatar for the whole capture. Keeping it costs one 192x192
+ * RGB565 frame (~73 KiB PSRAM), which the block-encode capture path
+ * can afford now that no full-size rotation buffer is allocated. */
+/* A camera.capture that lands while a reply is playing (or ending) runs
+ * into the TTS path's internal-RAM footprint: the DVP DMA buffer needs an
+ * 8,000-byte contiguous internal block, and during playback the largest
+ * free block has been seen at 6,144. Defer the command capture until the
+ * reply finishes and the block is back, bounded so a stuck turn cannot
+ * hold the command forever. The PWR photo does not defer: the user pressed
+ * for a photo now, and its own turn starts after the capture. */
+static void capture_defer_until_quiet(void)
+{
+    int64_t start = esp_timer_get_time();
+    bool logged = false;
+    while (esp_timer_get_time() - start < 20 * 1000000LL) {
+        muse_voice_view_t view = muse_voice_call_view();
+        bool speaking = view == MUSE_VOICE_VIEW_SPEAKING ||
+                        view == MUSE_VOICE_VIEW_ENDING;
+        size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+        if (!speaking && largest >= 9000)
+            break;
+        if (!logged) {
+            ESP_LOGI(TAG, "capture deferred: view=%d int_largest=%u",
+                     (int)view, (unsigned)largest);
+            logged = true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
+    if (logged)
+        ESP_LOGI(TAG, "capture defer done after %lld ms (int_largest=%u)",
+                 (long long)((esp_timer_get_time() - start) / 1000),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+}
+
+static bool capture_entry(char **jpeg_base64, const char **error, bool defer)
+{
+    if (defer)
+        capture_defer_until_quiet();
+    /* Show the capture state for the whole yield, not just at the shutter
+     * moment; the kept frame stays behind it instead of the built-in
+     * avatar. The shutter refreshes this with a shorter stay. */
+    muse_state_set_hint_for("[o] TAKING A PHOTO", 8000);
+#if CONFIG_MUSE_AVATAR_ANIMATIONS
+    bool stopped = muse_avatar_motion_yield(true);
+    /* The worker's stack is reclaimed by the idle task after it deletes
+     * itself; give it a moment so the 6 KiB is actually back. */
+    vTaskDelay(pdMS_TO_TICKS(50));
+    ESP_LOGI(TAG, "avatar yielded for capture (stopped=%d frame_kept=1 "
+                  "int_free=%u psram_free=%u)",
+             (int)stopped,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    bool ok = capture_base64(jpeg_base64, error);
+    muse_avatar_motion_yield(false);
+    ESP_LOGI(TAG, "avatar yield lifted after capture (ok=%d)", (int)ok);
+    return ok;
+#else
+    return capture_base64(jpeg_base64, error);
+#endif
+}
+
+bool s3lcd35_camera_capture(char **jpeg_base64, const char **error)
+{
+    return capture_entry(jpeg_base64, error, true);
 }
 
 /* PWR short press: shoot now and send the photo as its own message, instead
@@ -1431,7 +1727,7 @@ static void pwr_photo_task(void *arg)
     muse_chat_turn_begin();
     uint32_t note = muse_chat_note_id();
     const char *error = NULL;
-    bool ok = s3lcd35_camera_capture(&jpeg, &error);
+    bool ok = capture_entry(&jpeg, &error, false);
     if (ok) {
 #if CONFIG_MUSE_S3LCD35_SDCARD
         pwr_save_to_sd(jpeg);

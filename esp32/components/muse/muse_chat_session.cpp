@@ -3446,6 +3446,11 @@ extern "C" void muse_tts_set_provider(const muse_tts_provider_t *provider)
     s_tts.store(provider);
 }
 
+extern "C" const muse_tts_provider_t *muse_tts_provider(void)
+{
+    return s_tts.load();
+}
+
 /* Asks the provider to speak message i. True if it took it: the MP3 state is
  * reset for decode(), which tts_pump() feeds. */
 static bool tts_speak(int i)

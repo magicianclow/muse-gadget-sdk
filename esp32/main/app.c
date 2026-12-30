@@ -156,6 +156,11 @@
 #include "muse_chat.h"
 #include "muse_clock.h"
 #include "muse_history.h"
+#include "muse_state.h"
+#include "muse_tts.h"
+#if CONFIG_MUSE_AVATAR_ANIMATIONS
+#include "muse_avatar_motion.h"
+#endif
 #if CONFIG_MUSE_S3LCD35_SDCARD
 #include "boards/s3lcd35_sdcard.h"
 #include "vm_file_path.h"
@@ -5817,6 +5822,251 @@ static bool safe_mode_refuses(const char *command) {
 }
 #endif
 
+/* ---- speak.push: speak text outside a voice turn, when READY ----
+ * For a reply that missed the gadget (the turn ended before the text was
+ * ready): Muse pushes the text and the gadget captions and speaks it
+ * through the registered TTS provider, reusing the sound.play clip queue.
+ * Only while idle/READY; otherwise refused (or waited out with wait_ms).
+ * Worker stack and buffers are PSRAM; internal RAM cost is the job struct
+ * and the TTS provider's own task, as in a normal reply. */
+#if CONFIG_MUSE_ENABLED && CONFIG_MUSE_SOUND_PLAY
+#define SPEAK_PUSH_TEXT_MAX 1200
+#define SPEAK_PUSH_MP3_MAX (256 * 1024)
+#define SPEAK_PUSH_MAX_S 30
+#define SPEAK_PUSH_RATE 16000
+
+static atomic_bool s_speak_push_busy;
+
+typedef struct {
+    noise_ctrl_session_generation_t generation;
+    char request_id[64];
+    int wait_ms;
+    char *text;   /* PSRAM */
+} speak_push_job_t;
+
+static bool speak_push_ready(void)
+{
+    muse_voice_view_t view = muse_voice_call_view();
+    if (view != MUSE_VOICE_VIEW_NONE && view != MUSE_VOICE_VIEW_READY) return false;
+    if (muse_state_mode(NULL) != MUSE_MODE_IDLE) return false;
+    if (muse_voice_clip_pending() || muse_voice_sound_playing()) return false;
+    return true;
+}
+
+static bool speak_push_fence(uint32_t token)
+{
+    (void)token;
+    return true;
+}
+
+/* Caption in ~180-byte pages (UTF-8 boundary), spread over the clip. */
+static void speak_push_captions(const char *text, int duration_ms)
+{
+    size_t len = strlen(text);
+    int pages = (int)((len + 179) / 180);
+    if (pages < 1) pages = 1;
+    int per_ms = duration_ms / pages;
+    if (per_ms < 1200) per_ms = 1200;
+    const char *at = text;
+    for (int i = 0; i < pages && *at; i++) {
+        size_t n = strlen(at);
+        if (n > 180) {
+            n = 180;
+            while (n > 0 && (at[n] & 0xC0) == 0x80) n--;
+        }
+        char page[192];
+        memcpy(page, at, n);
+        page[n] = '\0';
+        muse_state_set_caption("%s", page);
+        at += n;
+        vTaskDelay(pdMS_TO_TICKS(per_ms));
+    }
+    muse_state_set_caption("%s", "");
+}
+
+static void speak_push_task(void *arg)
+{
+    speak_push_job_t *job = arg;
+    cJSON *result = NULL;
+    const muse_tts_provider_t *tts = muse_tts_provider();
+    int waited = 0;
+    while (!speak_push_ready() && waited < job->wait_ms) {
+        vTaskDelay(pdMS_TO_TICKS(250));
+        waited += 250;
+    }
+    if (!speak_push_ready()) {
+        result = command_error("not_ready",
+            "gadget is not READY (a turn or sound is active): retry when idle, or pass wait_ms");
+    } else if (muse_voice_clip_muted()) {
+        /* Muted (speaker off or volume 0): still deliver the text. Caption
+         * + history only, no TTS fetch or playback. */
+        muse_history_add(job->text);
+        int pages = (int)((strlen(job->text) + 179) / 180);
+        if (pages < 1) pages = 1;
+        int duration_ms = pages * 3000;
+        ESP_LOGI("speak.push", "muted: caption only, %d page(s) (waited %d ms)",
+                 pages, waited);
+        result = cJSON_CreateObject();
+        cJSON_AddBoolToObject(result, "ok", true);
+        cJSON *payload = cJSON_AddObjectToObject(result, "payload");
+        if (payload) {
+            cJSON_AddBoolToObject(payload, "queued", false);
+            cJSON_AddBoolToObject(payload, "muted", true);
+            cJSON_AddNumberToObject(payload, "duration_ms", duration_ms);
+            cJSON_AddNumberToObject(payload, "waited_ms", waited);
+        }
+        noise_ctrl_send_command_result(job->generation, job->request_id, result);
+        result = NULL;
+        speak_push_captions(job->text, duration_ms);
+    } else if (!tts) {
+        result = command_error("unsupported", "no TTS provider registered on this gadget");
+    } else {
+        muse_history_add(job->text);
+#if CONFIG_MUSE_AVATAR_ANIMATIONS
+        muse_avatar_motion_yield(true);
+#endif
+        uint8_t *mp3 = heap_caps_malloc(SPEAK_PUSH_MP3_MAX, MALLOC_CAP_SPIRAM);
+        size_t mp3_len = 0;
+        bool ok = mp3 && tts->start(job->text);
+        int64_t deadline = esp_timer_get_time() + 30 * 1000000LL;
+        while (ok && esp_timer_get_time() < deadline) {
+            muse_tts_state_t st = tts->state();
+            size_t n;
+            while (mp3_len < SPEAK_PUSH_MP3_MAX &&
+                   (n = tts->read(mp3 + mp3_len, SPEAK_PUSH_MP3_MAX - mp3_len)) > 0) {
+                mp3_len += n;
+            }
+            if (st == MUSE_TTS_FAILED) { ok = mp3_len > 0; break; }
+            if (st == MUSE_TTS_DONE) break;
+            if (st == MUSE_TTS_IDLE) { ok = false; break; }
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (!ok || !mp3_len) {
+            tts->cancel();
+            result = command_error("tts_failed", "TTS provider produced no audio");
+        } else {
+            int16_t *pcm = NULL;
+            bool truncated = false;
+            size_t frames = muse_chat_mp3_decode(mp3, mp3_len,
+                (size_t)SPEAK_PUSH_RATE * SPEAK_PUSH_MAX_S, &pcm, &truncated, 0);
+            if (!pcm || !frames) {
+                result = command_error("decode_failed", "TTS audio could not be decoded as MP3");
+            } else {
+                unsigned owner = muse_voice_owner();
+                uint32_t drops = muse_voice_clip_drops();
+                muse_voice_clip_t r = muse_voice_request_clip(pcm, frames, owner, drops,
+                                                              speak_push_fence, 0);
+                if (r == MUSE_VOICE_CLIP_QUEUED) {
+                    pcm = NULL; /* clip queue owns it and frees after playback */
+                    int duration_ms = (int)(frames * 1000 / SPEAK_PUSH_RATE);
+                    ESP_LOGI("speak.push", "queued: %u MP3 bytes -> %d ms (waited %d ms)",
+                             (unsigned)mp3_len, duration_ms, waited);
+                    result = cJSON_CreateObject();
+                    cJSON_AddBoolToObject(result, "ok", true);
+                    cJSON *payload = cJSON_AddObjectToObject(result, "payload");
+                    if (payload) {
+                        cJSON_AddBoolToObject(payload, "queued", true);
+                        cJSON_AddBoolToObject(payload, "muted", false);
+                        cJSON_AddNumberToObject(payload, "duration_ms", duration_ms);
+                        cJSON_AddNumberToObject(payload, "waited_ms", waited);
+                    }
+                    noise_ctrl_send_command_result(job->generation, job->request_id, result);
+                    result = NULL;
+                    speak_push_captions(job->text, duration_ms);
+                } else if (r == MUSE_VOICE_CLIP_MUTED) {
+                    /* Muted between the check above and queueing: caption
+                     * only, same as the muted path. History already added. */
+                    free(pcm);
+                    pcm = NULL;
+                    int pages = (int)((strlen(job->text) + 179) / 180);
+                    if (pages < 1) pages = 1;
+                    int duration_ms = pages * 3000;
+                    ESP_LOGI("speak.push", "muted at queue: caption only (waited %d ms)",
+                             waited);
+                    result = cJSON_CreateObject();
+                    cJSON_AddBoolToObject(result, "ok", true);
+                    cJSON *payload = cJSON_AddObjectToObject(result, "payload");
+                    if (payload) {
+                        cJSON_AddBoolToObject(payload, "queued", false);
+                        cJSON_AddBoolToObject(payload, "muted", true);
+                        cJSON_AddNumberToObject(payload, "duration_ms", duration_ms);
+                        cJSON_AddNumberToObject(payload, "waited_ms", waited);
+                    }
+                    noise_ctrl_send_command_result(job->generation, job->request_id, result);
+                    result = NULL;
+                    speak_push_captions(job->text, duration_ms);
+                } else {
+                    free(pcm);
+                    pcm = NULL;
+                    result = command_error("busy",
+                        "another sound is playing or waiting: try again when it ends");
+                }
+            }
+            free(pcm);
+        }
+        free(mp3);
+#if CONFIG_MUSE_AVATAR_ANIMATIONS
+        muse_avatar_motion_yield(false);
+#endif
+    }
+    if (result) {
+        noise_ctrl_send_command_result(job->generation, job->request_id, result);
+    }
+    free(job->text);
+    free(job);
+    atomic_store(&s_speak_push_busy, false);
+    vTaskDeleteWithCaps(NULL);
+}
+
+static cJSON *speak_push_command(cJSON *params, const char *request_id,
+                                 noise_ctrl_session_generation_t session_generation)
+{
+    cJSON *text = cJSON_GetObjectItem(params, "text");
+    if (!cJSON_IsString(text) || !text->valuestring[0] ||
+        strlen(text->valuestring) > SPEAK_PUSH_TEXT_MAX) {
+        return command_error("bad_params", "text (string, 1..1200 bytes) required");
+    }
+    int wait_ms = 0;
+    cJSON *wait = cJSON_GetObjectItem(params, "wait_ms");
+    if (cJSON_IsNumber(wait)) {
+        wait_ms = wait->valueint;
+        if (wait_ms < 0) wait_ms = 0;
+        if (wait_ms > 20000) wait_ms = 20000;
+    }
+    if (!wait_ms && !speak_push_ready()) {
+        return command_error("not_ready",
+            "gadget is not READY (a turn or sound is active): retry when idle, or pass wait_ms");
+    }
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&s_speak_push_busy, &expected, true)) {
+        return command_error("busy", "a speak.push is already in progress");
+    }
+    speak_push_job_t *job = calloc(1, sizeof(*job));
+    if (job) {
+        job->text = heap_caps_malloc(strlen(text->valuestring) + 1, MALLOC_CAP_SPIRAM);
+    }
+    if (!job || !job->text) {
+        if (job) free(job);
+        atomic_store(&s_speak_push_busy, false);
+        return command_error("out_of_memory", "failed to allocate speak.push job");
+    }
+    strcpy(job->text, text->valuestring);
+    job->generation = session_generation;
+    job->wait_ms = wait_ms;
+    strncpy(job->request_id, request_id, sizeof(job->request_id) - 1);
+    if (xTaskCreateWithCaps(speak_push_task, "speak_push", 6144, job, 4, NULL,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        free(job->text);
+        free(job);
+        atomic_store(&s_speak_push_busy, false);
+        return command_error("out_of_memory", "failed to start speak.push task");
+    }
+    cJSON *async = cJSON_CreateObject();
+    cJSON_AddBoolToObject(async, "_async", true);
+    return async;
+}
+#endif /* CONFIG_MUSE_ENABLED && CONFIG_MUSE_SOUND_PLAY */
+
 static cJSON *on_ws_command(
     const char *command, cJSON *params, const char *request_id,
     noise_ctrl_session_generation_t session_generation) {
@@ -5969,6 +6219,11 @@ static cJSON *on_ws_command(
         }
         return ok;
     }
+#if CONFIG_MUSE_ENABLED && CONFIG_MUSE_SOUND_PLAY
+    if (strcmp(command, "speak.push") == 0) {
+        return speak_push_command(params, request_id, session_generation);
+    }
+#endif
     if (strcmp(command, "history.push") == 0) {
         /* Insert text (e.g. a boot-time summary) at the top of History. */
         cJSON *text = cJSON_GetObjectItem(params, "text");
@@ -6012,6 +6267,26 @@ static cJSON *on_ws_command(
 #if CONFIG_HOMEHUB_VOICE
     if (strcmp(command, "voice.configure") == 0) {
         return voice_configure_command(params);
+    }
+#elif CONFIG_MUSE_ENABLED
+    if (strcmp(command, "voice.configure") == 0) {
+        /* Speaker volume 0-100 via muse_settings (persisted). Without
+         * volume, reports the current one. */
+        cJSON *volume = cJSON_GetObjectItem(params, "volume");
+        if (volume) {
+            if (!cJSON_IsNumber(volume) || volume->valueint < 0 ||
+                volume->valueint > 100) {
+                return command_error("bad_params", "volume must be 0-100");
+            }
+            muse_settings_set_volume_by(volume->valueint, MUSE_VOL_BY_PHONE);
+        }
+        cJSON *ok = cJSON_CreateObject();
+        cJSON_AddBoolToObject(ok, "ok", true);
+        cJSON *payload = cJSON_AddObjectToObject(ok, "payload");
+        if (payload) {
+            cJSON_AddNumberToObject(payload, "volume", muse_settings_volume());
+        }
+        return ok;
     }
 #endif
 #if CONFIG_HOMEHUB_SENSECAP_SENSORS
