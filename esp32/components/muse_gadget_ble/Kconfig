@@ -160,6 +160,17 @@ menu "Muse Gadget BLE audio (musegadgets protocol)"
             help
                 Push-to-talk always goes to Muse over Wi-Fi. The client still
                 gets gestures and can capture with start_mic.
+
+        config MUSE_GADGET_BLE_ROUTE_WIFI_FIRST
+            bool "Wi-Fi first, BLE when Wi-Fi can't take it"
+            help
+                Push-to-talk goes to Muse over Wi-Fi whenever the Wi-Fi
+                path can start a turn right now. When it cannot (Wi-Fi
+                down, or the VM session still reconnecting), a connected
+                client that turned on push-to-talk gets the utterance
+                instead of the press waiting on a Wi-Fi rejoin. With
+                neither, the offline queue / Wi-Fi note path decides, as
+                in AUTO.
     endchoice
 
     config MUSE_GADGET_BLE_LC3

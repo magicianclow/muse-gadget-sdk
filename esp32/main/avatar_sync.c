@@ -441,7 +441,16 @@ static bool busy_with_reserve(size_t reserve) {
            heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < reserve ||
            !noise_tx_has_dma_headroom(NULL) || !noise_tx_has_contiguous_dma_headroom();
 }
-static bool busy(void) { return busy_with_reserve(48 * 1024); }
+/* BLE gadget builds run Wi-Fi + BLE audio together and sit well under
+ * 48 KiB internal free at idle; the stock reserve makes every sync
+ * attempt abort mid-download ("Unavailable"). 24 KiB still leaves room
+ * for the voice/UI tasks, whose own checks are in busy_with_reserve. */
+#if CONFIG_MUSE_GADGET_BLE_AUDIO
+#define AVATAR_INTERNAL_RESERVE (24 * 1024)
+#else
+#define AVATAR_INTERNAL_RESERVE (48 * 1024)
+#endif
+static bool busy(void) { return busy_with_reserve(AVATAR_INTERNAL_RESERVE); }
 static bool cancelled(unsigned generation) {
     return generation != atomic_load(&s_generation) || atomic_load(&s_source) != MUSE_AVATAR_PERSONAL;
 }
@@ -478,7 +487,7 @@ static void motion_yield_end(void) {
  * internal RAM reserve. Otherwise the S3-18 worker can hold sync below it
  * indefinitely. On success the caller owns one yield until sync finishes. */
 static bool begin_refresh(int64_t *next) {
-#if CONFIG_MUSE_BOARD_WAVESHARE_S3_18 && CONFIG_MUSE_AVATAR_ANIMATIONS
+#if CONFIG_MUSE_AVATAR_ANIMATIONS
     /* The voice, UI and DMA checks first; then internal RAM, which a playing
      * clip's worker can hold under the reserve (its stack, task and the
      * decoder's small blocks), so park it rather than wait. With no clip
@@ -746,10 +755,20 @@ static bool cache_retry(const avatar_identity_t *identity, unsigned generation) 
 static int decode_still(const uint8_t *bytes, size_t len, size_t budget, uint32_t content_epoch, image_t **out) {
     avatar_webp_result_t decoded;
     *out = NULL;
+    #if defined(CONFIG_MUSE_GADGET_BLE_AUDIO)
+    /* W175: alpha stills decode as RGBA (4 B/px); 320px needs 400 KiB, more
+     * than BLE+realtime-voice idle PSRAM leaves. 224px = 196 KiB fits. */
+    bool ok = avatar_webp_decode(bytes, len, 224, budget, &decoded);
+#else
     bool ok = avatar_webp_decode(bytes, len, AVATAR_WEBP_MAX_EDGE, budget, &decoded);
+#endif
     if (!ok) {
         atomic_store(&s_last_peak, decoded.peak_bytes + len + AVATAR_WORKSPACE);
-        ESP_LOGW("link.avatar", "decode %s; peak=%u", decoded.error, (unsigned)decoded.peak_bytes);
+        ESP_LOGW("link.avatar", "decode %s; peak=%u budget=%u psram_free=%u largest=%u reserve=%u",
+                 decoded.error, (unsigned)decoded.peak_bytes, (unsigned)budget,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+                 (unsigned)AVATAR_RESERVE);
         return decoded.error && !strcmp(decoded.error, "no_memory") ? 0 : -1;
     }
     *out = new_image(decoded.pixels, decoded.width, decoded.height, content_epoch);
@@ -1031,6 +1050,10 @@ static void worker_task(void *arg) {
                 /* The copy is being made: try again after its Retry-After. */
                 next = esp_timer_get_time() + (int64_t)wait * 1000000;
             } else {
+                ESP_LOGW("link.avatar", "sync failed; int_free=%u psram_free=%u busy=%d asleep=%d",
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                         busy(), muse_state_asleep());
                 atomic_store(&s_status, s_image ? "Using saved avatar" : "Unavailable");
 #if CONFIG_MUSE_AVATAR_WHITE_MATTE
                 if (s_reload) { s_reload = false; loaded = false; next_cache = 0; cache_wait = 1; }

@@ -1520,6 +1520,7 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
             return true;
         }
 #endif
+        int64_t iter_us = esp_timer_get_time();
         size_t n = muse_chat_turn_read(buf, MUSE_AUDIO_CHUNK, speaking || done ? 0 : 20);
         if (n) {
             atomic_store(&s_reply_waiting, false);
@@ -1569,6 +1570,15 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
         /* The page being said, or before the speech the reply's opening page. */
         if ((speaking || replied) && muse_chat_turn_caption(played, page, sizeof(page))) {
             muse_state_set_caption("%s", page);
+        }
+        /* Never spin: with no audio queued (a long reply's TTS still
+         * fetching, or a speaker write that fails at once) this loop
+         * otherwise runs flat out at voice priority and the LVGL task
+         * never gets a frame -- the screen freezes on the last caption
+         * while the turn itself carries on. A chunk is 20 ms of audio;
+         * an iteration that took far less than that yields the rest. */
+        if (esp_timer_get_time() - iter_us < 10000) {
+            vTaskDelay(pdMS_TO_TICKS(10));
         }
     }
     if (played) {
@@ -2795,12 +2805,24 @@ typedef enum {
 } face_t;
 
 static volatile int s_face_pending = -1;   /* the client's latest mg_assistant_state_t, -1 none */
+static volatile int64_t s_wifi_turn_end_us;   /* when the last Wi-Fi turn ended (0: none / a BLE turn since) */
 static face_t s_face;
 static int64_t s_face_until;
 static bool s_face_playing;
 
 void muse_voice_assistant_state(uint8_t state)
 {
+    /* A Wi-Fi turn runs its own face and ends in go_idle(); the app's
+     * assistant_state for that same turn must not latch thinking/speaking
+     * again after it (the home clock never came back). The app's copy can
+     * also arrive after the turn already ended -- in a run of turns, after
+     * the last one -- so keep suppressing for a while past the end. A BLE
+     * turn clears the stamp (mg_turn), so its own states still land. */
+    if ((state == mg_assistant_state_thinking || state == mg_assistant_state_responding) &&
+        (atomic_load(&s_wifi_turn) ||
+         (s_wifi_turn_end_us && esp_timer_get_time() - s_wifi_turn_end_us < 15000000))) {
+        return;
+    }
     s_face_pending = state;
     muse_state_nudge();   /* wakes a resting voice task */
 }
@@ -2941,6 +2963,7 @@ static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake
 {
     (void)wake;   /* a waking press passed the hold threshold too */
     bool ble = route == MG_ROUTE_BLE || route == MG_ROUTE_HELD;   /* a held live turn is a BLE turn */
+    if (ble) s_wifi_turn_end_us = 0;   /* this turn's assistant_state is the client's own */
     /* A call's capture is never a talk turn, the user's own talk hold in a call included (it's the call's
      * speech): no listening face, no own turn, no turn face after it (the call screen has the display; nothing
      * is left latched once the hold and the call end). */
@@ -3492,6 +3515,9 @@ static void voice_task(void *arg)
     for (;;) {
         bool wake = false;
         AT("loop top");
+#if CONFIG_MUSE_GADGET_BLE_AUDIO
+        if (atomic_load(&s_wifi_turn)) s_wifi_turn_end_us = esp_timer_get_time();
+#endif
         atomic_store(&s_wifi_turn, false);   /* each Wi-Fi turn below sets it until it's done */
         barge_resume();   /* a press decided without a turn (a tap, no route, a waking tap): the reply resumes */
         /* This press came from the wake word glue. One that interrupted a
@@ -3991,6 +4017,10 @@ static void voice_task(void *arg)
         }
 #endif
         pre_reset();
+#if CONFIG_MUSE_GADGET_BLE_AUDIO
+        s_face = FACE_NONE;   /* the Wi-Fi turn's end: no BLE face latch */
+        s_face_pending = -1;
+#endif
         if (!pending_down && muse_state_mode(NULL) != MUSE_MODE_IDLE) {
             muse_state_make_happy();
             go_idle("");

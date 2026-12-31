@@ -30,6 +30,9 @@
 #if CONFIG_MUSE_LATEST_REPLY
 #include "muse_latest_reply.h"
 #endif
+#if CONFIG_MUSE_HISTORY_PAGE
+#include "muse_history.h"
+#endif
 
 #include <stdatomic.h>
 #include "muse_options_ui.h"
@@ -210,6 +213,10 @@ static bool s_note_listening;   /* a toggled note is recording: keep its face up
  * read from any task (single word, benign if briefly stale). */
 static volatile bool s_face_active = true;
 static lv_obj_t *s_face;
+#if CONFIG_MUSE_HISTORY_PAGE
+static lv_obj_t *s_history_tile;   /* recent replies, one swipe right of the face */
+static void history_page_refresh(void);
+#endif
 
 static void update_tileview_swipe(void)
 {
@@ -229,6 +236,9 @@ static void tile_changed_cb(lv_event_t *e)
     s_face_active = (lv_tileview_get_tile_active(tv) == s_face);
 #if CONFIG_MUSE_LATEST_REPLY
     muse_latest_reply_set_visible(lv_tileview_get_tile_active(tv) == muse_latest_reply_tile());
+#endif
+#if CONFIG_MUSE_HISTORY_PAGE
+    if (lv_tileview_get_tile_active(tv) == s_history_tile) history_page_refresh();
 #endif
 }
 
@@ -1510,6 +1520,9 @@ static const lv_font_t *font_pick(const lv_font_t *full, const lv_font_t *compac
 #if CONFIG_MUSE_CJK_FONT_NOTO
 LV_FONT_DECLARE(muse_font_cjk_noto_16)
 #define CJK_FONT muse_font_cjk_noto_16
+#elif CONFIG_MUSE_CJK_FONT_NOTO_KR
+LV_FONT_DECLARE(muse_font_cjk_noto_kr_16)
+#define CJK_FONT muse_font_cjk_noto_kr_16
 #elif CONFIG_MUSE_CJK_FONT_NOTO_TC
 LV_FONT_DECLARE(muse_font_cjk_noto_tc_16)
 #define CJK_FONT muse_font_cjk_noto_tc_16
@@ -1587,6 +1600,13 @@ static const lv_font_t *caption_font(void)
         font.fallback = &cjk;
 #endif
 #endif
+#if CONFIG_MUSE_CJK_FONT_NOTO_KR
+        /* The label's font sets every line's box and baseline:
+         * unscii-16's 17 px / 0 under Noto KR's 22 px / 5 made
+         * Korean lines overlap and clip. */
+        font.line_height = 22;
+        font.base_line = 5;
+#endif
     }
     return &font;
 #else
@@ -1658,6 +1678,14 @@ static void set_caption_font(const char *caption)
     if (muse_text_has_cjk(caption)) {
         int lines = s_cjk_lines;
         int line_h = lv_font_get_line_height(caption_font());
+#if CONFIG_MUSE_CJK_FONT_NOTO_KR
+        /* caption_font() is unscii-16 (17 px) falling back to Noto KR,
+         * whose line box is 22 px: sizing the band by unscii clipped
+         * the second line's descenders and let DOTS eat text. */
+        if (line_h < 22) {
+            line_h = 22;
+        }
+#endif
         int space = lines > 1 ? CJK_LINE_SPACE : 2;
         lv_obj_set_style_text_font(s_caption_lbl, caption_font(), 0);
         lv_obj_set_style_text_line_space(s_caption_lbl, space, 0);
@@ -1809,6 +1837,370 @@ static void move_muse(int px, int y)
     lv_anim_start(&a);
 }
 
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_LCD_35 || CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+/*
+ * Caption presentation for this board (480x320, the compact layout):
+ * the shape proposed on issue #955, over the existing caption band.
+ * While Muse thinks, three dots pulse above the band (the band keeps
+ * the heard transcript; an opening/waiting line is hidden behind the
+ * dots). Each reply page fades in as one short phrase, the page
+ * before it stays above the band, dimmed, as scrollback (the full
+ * text is the History page's; no touch gesture is taken from the
+ * tileview, volume swipe or touch-talk), and the avatar shrinks and
+ * rises for the turn, returning when it ends. A speak.push caption
+ * (mode stays idle) gets the same treatment when its page is long
+ * enough to be a pushed sentence rather than a hint. Muted and
+ * text-only replies pace through the same captions, so they present
+ * the same; TTS playback itself is untouched.
+ *
+ * Cost: two labels, no task, no timer of its own (update_status runs
+ * every frame), no buffer (the previous page is the caption label's
+ * own text, copied into the dim label). Internal RAM is the two
+ * label objects and their text in LVGL's heap.
+ */
+#define CAP_FX_AVATAR_PX 128    /* from s_canvas_px (213), while presenting */
+#define CAP_FX_AVATAR_Y (-48)   /* its centre: clear of the state line above */
+#define CAP_FX_FADE_S 0.22f     /* a page's fade-in */
+#define CAP_FX_PUSH_MIN 48      /* bytes: a pushed sentence, not a hint */
+#ifndef CJK_LINE_SPACE
+#define CJK_LINE_SPACE 4
+#define CJK_BAND_PAD 6
+#endif
+
+static lv_obj_t *s_cap_prev_lbl;   /* the previous page, dimmed */
+static lv_obj_t *s_cap_dots_lbl;   /* the waiting dots */
+static bool s_cap_fx_on;           /* the presentation layout is up */
+static bool s_cap_fx_reply;        /* a reply/push page has shown this session */
+static float s_cap_fade_t0 = -1;   /* when the page's fade began, -1: done */
+static float s_cap_page_t0;        /* when the last page showed (idle timeout) */
+static bool s_cap_label_is_page;   /* the band holds a page, not a hint/activity */
+static int s_cap_dots_phase = -1;  /* dots lit, 0..3 */
+
+/* The firmware's own waiting lines, in English and in Korean
+ * (muse_lang.c): while one shows, the dots say it instead. */
+static bool cap_fx_waiting_text(const char *t)
+{
+    static const char *const WAITING[] = {
+        "", "Sending voice note", "Saved note sent", "Sending saved note",
+        "Note sent, waiting for Muse", "Muse has an answer",
+        "Connecting to Muse...", "One moment...", "Waking up...",
+        "ASKING MUSE...", "WAITING FOR MUSE...", "CONNECTING TO MUSE...",
+        "음성 메모 보내는 중", "저장된 메모 전송 완료", "저장된 메모 보내는 중",
+        "전송 완료, Muse 대기 중", "Muse 답변 도착", "Muse 연결 중...",
+        "잠시만요...", "시작 중...", "Muse에게 묻는 중...", "Muse 대기 중...",
+    };
+    for (size_t i = 0; i < sizeof(WAITING) / sizeof(WAITING[0]); i++) {
+        if (!strcmp(t, WAITING[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A page worth presenting: a turn's reply, or a pushed sentence. */
+static bool cap_fx_page(muse_mode_t mode, const char *t)
+{
+    return t[0] && t[0] != '"' && !cap_fx_waiting_text(t) &&
+           (mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING ||
+            strlen(t) > CAP_FX_PUSH_MIN);
+}
+
+static void cap_fx_build(lv_obj_t *face)
+{
+    s_cap_prev_lbl = make_label(face, caption_font(), COLOR_DIM);
+    lv_obj_set_size(s_cap_prev_lbl, s_w - 24, 16 + 6);
+    lv_obj_set_style_pad_hor(s_cap_prev_lbl, CJK_BAND_PAD, 0);
+    lv_obj_set_style_text_line_space(s_cap_prev_lbl, CJK_LINE_SPACE, 0);
+    lv_obj_set_style_text_opa(s_cap_prev_lbl, LV_OPA_50, 0);
+    lv_label_set_long_mode(s_cap_prev_lbl, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_remove_flag(s_cap_prev_lbl, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_cap_prev_lbl, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_align(s_cap_prev_lbl, LV_ALIGN_BOTTOM_MID, 0, SMALL_BAND_Y - 56);
+
+    s_cap_dots_lbl = make_label(face, &lv_font_montserrat_28, COLOR_ACCENT);
+    lv_obj_set_width(s_cap_dots_lbl, 90);   /* fixed: the dots grow in place */
+    lv_label_set_text(s_cap_dots_lbl, ". . .");
+    lv_obj_remove_flag(s_cap_dots_lbl, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_cap_dots_lbl, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_align(s_cap_dots_lbl, LV_ALIGN_BOTTOM_MID, 0, SMALL_BAND_Y - 56);
+    ESP_LOGI(TAG, "caption fx: dots, page fade, previous page, small avatar");
+}
+
+/* The same page, still arriving: a streaming reply re-issues its first
+ * page as it grows (and re-wraps), so the band's old text is a prefix of
+ * the new one, whitespace aside. That is not a page turn -- promoting it
+ * to scrollback shows the sentence twice, dimmed above itself. A real
+ * next page is disjoint text and shares no long prefix. */
+static bool cap_fx_same_page(const char *a, const char *b)
+{
+    size_t matched = 0;
+    for (;;) {
+        while (*a == ' ' || *a == '\n' || *a == '\r' || *a == '\t') {
+            a++;
+        }
+        while (*b == ' ' || *b == '\n' || *b == '\r' || *b == '\t') {
+            b++;
+        }
+        if (!*a || !*b) {
+            return matched > 0;   /* one is a prefix of the other */
+        }
+        if (*a != *b) {
+            break;
+        }
+        a++;
+        b++;
+        matched++;
+    }
+    /* Mostly the same page with an edit near the end (a re-wrap that
+     * changed a word, sentence case): still not scrollback. */
+    size_t rest_a = strlen(a), rest_b = strlen(b);
+    size_t shorter = matched + (rest_a < rest_b ? rest_a : rest_b);
+    return matched >= 24 && matched * 10 >= shorter * 7;
+}
+
+/* Page-boundary overlap: the pager carries the tail of one page into
+ * the head of the next (a line repeated for continuity), so the old
+ * page's suffix is the new page's prefix. Promoting the old page
+ * whole then shows that stretch twice, dimmed above itself. Find the
+ * longest such overlap (whitespace aside, ASCII case aside -- a
+ * re-wrap or sentence-casing may differ) and write the old page
+ * without it to buf. Returns false when there is no overlap worth
+ * trimming; a true return with an empty buf means what is left is
+ * too small to be context and the scrollback should hide. */
+#define CAP_FX_OVERLAP_MIN 12   /* bytes, whitespace aside */
+#define CAP_FX_SCROLLBACK_MIN 24 /* bytes left, whitespace aside */
+EXT_RAM_BSS_ATTR static char s_cap_trim_buf[640];
+
+static bool cap_fx_is_space(char c)
+{
+    return c == ' ' || c == '\n' || c == '\r' || c == '\t';
+}
+
+static bool cap_fx_overlap_trim(const char *old, const char *shown,
+                                char *buf, size_t bufsz)
+{
+    size_t old_len = strlen(old);
+    if (old_len >= bufsz) {
+        return false;
+    }
+    for (size_t i = 0; i < old_len; i++) {
+        if (cap_fx_is_space(old[i]) || (old[i] & 0xc0) == 0x80) {
+            continue;   /* start at a word/character boundary */
+        }
+        const char *a = old + i, *b = shown;
+        size_t matched = 0;
+        for (;;) {
+            while (cap_fx_is_space(*a)) {
+                a++;
+            }
+            while (cap_fx_is_space(*b)) {
+                b++;
+            }
+            if (!*a) {
+                break;   /* the whole suffix matched the new head */
+            }
+            if (!*b) {
+                matched = 0;   /* the new page ended first: not a carry-over */
+                break;
+            }
+            char ca = *a, cb = *b;
+            if (ca >= 'A' && ca <= 'Z') {
+                ca += 'a' - 'A';
+            }
+            if (cb >= 'A' && cb <= 'Z') {
+                cb += 'a' - 'A';
+            }
+            if (ca != cb) {
+                matched = 0;
+                break;
+            }
+            a++;
+            b++;
+            matched++;
+        }
+        if (matched < CAP_FX_OVERLAP_MIN) {
+            continue;
+        }
+        /* Longest overlap (smallest i) wins: keep only what precedes it. */
+        size_t keep = i;
+        while (keep > 0 && cap_fx_is_space(old[keep - 1])) {
+            keep--;
+        }
+        size_t left = 0;
+        for (size_t j = 0; j < keep; j++) {
+            if (!cap_fx_is_space(old[j])) {
+                left++;
+            }
+        }
+        if (left < CAP_FX_SCROLLBACK_MIN) {
+            buf[0] = '\0';
+            return true;
+        }
+        memcpy(buf, old, keep);
+        buf[keep] = '\0';
+        return true;
+    }
+    return false;
+}
+
+/* Scrollback is one line: the last line of the trimmed previous page.
+ * A three-line heard page (1.75C) trimmed of its carry-over still has
+ * two lines left; showing both in the one-line label spilled the
+ * first over the avatar and the second over the current page. */
+static const char *cap_fx_last_line(const char *t)
+{
+    const char *nl = strrchr(t, '\n');
+    return nl ? nl + 1 : t;
+}
+
+/* A fresh caption is about to replace the band's text (update_status,
+ * before lv_label_set_text): keep the page it replaces as scrollback
+ * and start the new page's fade. */
+static void cap_fx_on_fresh(const char *shown, bool activity, muse_mode_t mode, float now)
+{
+    if (!s_cap_prev_lbl) {
+        return;
+    }
+    if (activity) {
+        s_cap_label_is_page = false;
+        return;
+    }
+    if (!shown[0]) {
+        if (mode == MUSE_MODE_IDLE) {
+            s_cap_fx_reply = false;   /* the session ended (a push cleared) */
+            lv_obj_add_flag(s_cap_prev_lbl, LV_OBJ_FLAG_HIDDEN);
+        }
+        return;
+    }
+    if (!cap_fx_page(mode, shown)) {
+        s_cap_label_is_page = false;
+        return;
+    }
+    const char *old = lv_label_get_text(s_home && s_reply_lbl ? s_reply_lbl : s_caption_lbl);
+    bool same_page = s_cap_fx_reply && s_cap_label_is_page && old[0] &&
+                     cap_fx_same_page(old, shown);
+    if (same_page) {
+        /* The page is only growing: keep whatever scrollback an earlier
+         * real page turn left, unless that too is this page or carries
+         * over into it. */
+        const char *prev = lv_label_get_text(s_cap_prev_lbl);
+        if (prev[0] && cap_fx_same_page(prev, shown)) {
+            lv_obj_add_flag(s_cap_prev_lbl, LV_OBJ_FLAG_HIDDEN);
+        } else if (prev[0] && cap_fx_overlap_trim(prev, shown,
+                                                   s_cap_trim_buf,
+                                                   sizeof(s_cap_trim_buf))) {
+            if (s_cap_trim_buf[0]) {
+                lv_label_set_text(s_cap_prev_lbl, cap_fx_last_line(s_cap_trim_buf));
+            } else {
+                lv_obj_add_flag(s_cap_prev_lbl, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    } else if (s_cap_fx_reply && s_cap_label_is_page && old[0] && strcmp(old, shown)) {
+        /* Drop the carry-over stretch the new page repeats; if that
+         * leaves nothing worth reading, no scrollback at all. */
+        const char *scrollback = old;
+        if (cap_fx_overlap_trim(old, shown, s_cap_trim_buf,
+                                sizeof(s_cap_trim_buf))) {
+            scrollback = s_cap_trim_buf;
+        }
+        scrollback = cap_fx_last_line(scrollback);
+        if (!scrollback[0]) {
+            lv_obj_add_flag(s_cap_prev_lbl, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            bool cjk = muse_text_has_cjk(scrollback);
+            lv_obj_set_style_text_font(s_cap_prev_lbl, cjk ? caption_font() : &lv_font_unscii_8, 0);
+            lv_obj_set_style_text_line_space(s_cap_prev_lbl, cjk ? CJK_LINE_SPACE : 2, 0);
+            lv_obj_set_height(s_cap_prev_lbl, cjk ? 22 + 2 : caption_band_h());
+            if (s_home && s_reply_lbl) {
+                /* Just above the reply page, at its width: the small
+                 * band's offsets land inside the avatar on the round
+                 * home screen. */
+                const answer_layout_t *l = &s_answers[ANSWER_HEARD];
+                lv_obj_set_width(s_cap_prev_lbl, l->w);
+                lv_obj_align(s_cap_prev_lbl, LV_ALIGN_BOTTOM_MID, 0,
+                             l->top - s_h / 2 - 2);
+            } else {
+                lv_obj_set_width(s_cap_prev_lbl, s_w - 24);
+                lv_obj_align(s_cap_prev_lbl, LV_ALIGN_BOTTOM_MID, 0,
+                             SMALL_BAND_Y - (cjk ? 56 : 28));
+            }
+            lv_label_set_text(s_cap_prev_lbl, scrollback);
+            lv_obj_remove_flag(s_cap_prev_lbl, LV_OBJ_FLAG_HIDDEN);
+        }
+    } else if (!s_cap_fx_reply) {
+        lv_obj_add_flag(s_cap_prev_lbl, LV_OBJ_FLAG_HIDDEN);
+    }
+    s_cap_fx_reply = true;
+    s_cap_label_is_page = true;
+    s_cap_page_t0 = now;
+    if (!same_page) {
+        s_cap_fade_t0 = now;
+        lv_obj_set_style_text_opa(s_home && s_reply_lbl ? s_reply_lbl : s_caption_lbl,
+                                  LV_OPA_TRANSP, 0);
+    }
+}
+
+/* Every frame, after the caption is settled: the layout (avatar
+ * small while a turn or a pushed sentence presents), the waiting
+ * dots, and the page fade. */
+static void cap_fx_tick(muse_mode_t mode, const char *caption, bool activity, float now)
+{
+    if (!s_cap_prev_lbl) {
+        return;
+    }
+    /* Idle with a page still up is a speak.push (or a reply's last
+     * page held): present until it clears, at most 10 s past the
+     * last page, so an error caption left up doesn't keep Muse small. */
+    bool presenting = mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING ||
+                      (mode == MUSE_MODE_IDLE && s_cap_fx_reply && caption[0] &&
+                       now - s_cap_page_t0 < 10.0f);
+    if (presenting != s_cap_fx_on) {
+        s_cap_fx_on = presenting;
+        if (!s_home) {
+            move_muse(presenting ? CAP_FX_AVATAR_PX : s_canvas_px,
+                      presenting ? CAP_FX_AVATAR_Y : s_big_y);
+        }
+        if (!presenting) {
+            s_cap_fx_reply = false;
+            lv_obj_add_flag(s_cap_prev_lbl, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(s_cap_dots_lbl, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_text_opa(s_caption_lbl, LV_OPA_COVER, 0);
+            if (s_reply_lbl) lv_obj_set_style_text_opa(s_reply_lbl, LV_OPA_COVER, 0);
+            s_cap_fade_t0 = -1;
+        }
+    }
+    /* Waiting: thinking with no reply page yet, or research activity.
+     * The dots sit where the previous page would; a waiting line of
+     * the firmware's own hides behind them, the heard transcript
+     * (quoted) stays in the band. */
+    bool waiting = activity || (mode == MUSE_MODE_THINKING && !s_cap_fx_reply);
+    lv_obj_set_flag(s_cap_dots_lbl, LV_OBJ_FLAG_HIDDEN, !waiting);
+    if (waiting) {
+        lv_obj_add_flag(s_cap_prev_lbl, LV_OBJ_FLAG_HIDDEN);   /* the dots take its place */
+        int phase = (int)(now / 0.35f) % 4;
+        if (phase != s_cap_dots_phase) {
+            s_cap_dots_phase = phase;
+            lv_label_set_text(s_cap_dots_lbl,
+                              phase == 0 ? "" : phase == 1 ? "." : phase == 2 ? ". ." : ". . .");
+        }
+        if (!activity && cap_fx_waiting_text(caption)) {
+            lv_obj_add_flag(s_caption_lbl, LV_OBJ_FLAG_HIDDEN);
+        }
+    } else {
+        s_cap_dots_phase = -1;
+    }
+    if (s_cap_fade_t0 >= 0) {
+        float k = (now - s_cap_fade_t0) / CAP_FX_FADE_S;
+        if (k >= 1) {
+            k = 1;
+            s_cap_fade_t0 = -1;
+        }
+        lv_obj_set_style_text_opa(s_home && s_reply_lbl ? s_reply_lbl : s_caption_lbl,
+                                  (lv_opa_t)(k * LV_OPA_COVER), 0);
+    }
+}
+#endif /* caption presentation boards */
+
 static int reply_glyph_px(uint32_t letter, uint32_t next)
 {
     int layout = s_page_for >= 0 ? s_page_for : ANSWER_HEARD;
@@ -1870,6 +2262,28 @@ static void set_answer(int which)
         lv_obj_set_style_transform_pivot_y(s_reply_lbl, l->h / l->scale / 2, 0);
         lv_obj_align(s_reply_lbl, LV_ALIGN_CENTER, 0, l->top + l->h / 2);
         lv_obj_set_style_text_align(s_reply_lbl, l->align, 0);
+    } else if (s_reply_lbl) {
+        /* Back on the home/clock: drop the reply's transform and fade
+         * entirely. A scaled, part-transparent label left in the tree
+         * makes LVGL allocate a draw layer for it on every redraw;
+         * under PSRAM pressure that allocation fails frame after
+         * frame and the clock screen stops updating. */
+        lv_obj_set_style_transform_scale_x(s_reply_lbl, 256, 0);
+        lv_obj_set_style_transform_scale_y(s_reply_lbl, 256, 0);
+        lv_obj_set_style_text_opa(s_reply_lbl, LV_OPA_COVER, 0);
+        lv_label_set_text(s_reply_lbl, "");
+        lv_obj_add_flag(s_reply_lbl, LV_OBJ_FLAG_HIDDEN);
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_LCD_35 || CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+        if (s_cap_prev_lbl) {
+            lv_label_set_text(s_cap_prev_lbl, "");
+            lv_obj_add_flag(s_cap_prev_lbl, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (s_cap_dots_lbl) lv_obj_add_flag(s_cap_dots_lbl, LV_OBJ_FLAG_HIDDEN);
+        s_cap_fade_t0 = -1;
+        s_cap_fx_reply = false;
+        s_cap_label_is_page = false;
+#endif
+        ESP_LOGI(TAG, "reply layout down: home/clock restored, caption cleared");
     }
     move_muse(l ? l->px : s_canvas_px, l ? l->y : s_big_y);
     update_control_hints(muse_state_mode(NULL));
@@ -2373,6 +2787,21 @@ static void build_answer(lv_obj_t *face, int ring_in)
     const lv_font_t *font = caption_font();
     int cw = lv_font_get_glyph_width(font, 'M', ' ');
     int pitch = lv_font_get_line_height(font) + CAPTION_LINE_SPACE;
+#if CONFIG_MUSE_CJK_FONT_NOTO_KR
+    /* unscii-16's 17 px line box under Noto KR's 22 px glyphs made
+     * heard pages overlap their own lines. */
+    if (pitch < 22 + CAPTION_LINE_SPACE) {
+        pitch = 22 + CAPTION_LINE_SPACE;
+    }
+#endif
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+    /* Two heard lines plus the one-line scrollback above them: a
+     * three-line page advances two lines at a turn and its trimmed
+     * scrollback spilled over the avatar and the current page. */
+    const int heard_lines = 2;
+#else
+    const int heard_lines = 3;
+#endif
 
     answer_layout_t *l = &s_answers[ANSWER_HEARD];
     int cell = s_canvas_px / MUSE_PX_W - 1;
@@ -2382,9 +2811,9 @@ static void build_answer(lv_obj_t *face, int ring_in)
     l->px = MUSE_PX_W * cell;
     l->y = s_big_y;
     l->align = LV_TEXT_ALIGN_CENTER;
-    int h = 3 * pitch - CAPTION_LINE_SPACE;
+    int h = heard_lines * pitch - CAPTION_LINE_SPACE;
     int art_bottom = l->y + l->px / 2 - ART_BLANK_ROWS * cell;
-    set_reply_box(l, CAPTION_W / cw, 3, reply_bottom(CAPTION_W, ring_in) - h, cw, pitch);
+    set_reply_box(l, CAPTION_W / cw, heard_lines, reply_bottom(CAPTION_W, ring_in) - h, cw, pitch);
 #if CONFIG_MUSE_CJK_FONT_24
     for (int c = CAPTION_W / cw; c > l->cols; c--) {   /* CAPTION_W already spans 16 Hangul cells */
 #else
@@ -2392,7 +2821,7 @@ static void build_answer(lv_obj_t *face, int ring_in)
 #endif
         int top = reply_bottom(c * cw, ring_in) - h;
         if (top >= art_bottom + 6 && fits_across(c * cw, top, ring_in)) {
-            set_reply_box(l, c, 3, top, cw, pitch);
+            set_reply_box(l, c, heard_lines, top, cw, pitch);
             break;
         }
     }
@@ -2400,7 +2829,7 @@ static void build_answer(lv_obj_t *face, int ring_in)
      * else an icon under it hides while it's up (update_control_hints). */
     const answer_layout_t wide = *l;
     for (int c = l->cols - 1; c >= CAPTION_W / cw - 1 && reply_meets_rim(l); c--) {
-        set_reply_box(l, c, 3, reply_bottom(c * cw, ring_in) - h, cw, pitch);
+        set_reply_box(l, c, heard_lines, reply_bottom(c * cw, ring_in) - h, cw, pitch);
     }
     if (reply_meets_rim(l)) {
         *l = wide;
@@ -2592,7 +3021,7 @@ static void apply_text_size(void)
      * bytes of the caption a character at most, but its pages without any
      * show in the Text size font, so no more of its rows than that has. */
 #if CONFIG_MUSE_CJK_FONT
-    int cjk_cols = (s_w - 6) / lv_font_get_glyph_width(caption_font(), 'M', ' ');
+    int cjk_cols = (s_w - 6) / lv_font_get_glyph_width(caption_font(), 0xAC00, 0);
     int cjk_lines = full_rows(caption_font(), CJK_LINE_SPACE);
     cjk_lines = cjk_lines < lines ? cjk_lines : lines;
     while (cjk_lines > 1 && (3 * cjk_cols + 1) * cjk_lines > MUSE_CAPTION_MAX - 1) {
@@ -2769,6 +3198,71 @@ static lv_obj_t *s_listen_icon;   /* status line: "Hey Muse" listening is on */
 static int s_shown_listen = -1;   /* 0 hidden, 1 on but paused, 2 listening */
 #endif
 
+#if CONFIG_MUSE_HISTORY_PAGE
+/* The history page (3.5C): the recent-reply ring, newest first, one swipe
+ * right of the face. Text uses caption_font(), whose CJK fallback is the
+ * Noto Sans KR subset on this board, so Korean replies read as captions do. */
+static lv_obj_t *s_history_rows[MUSE_HISTORY_MAX];
+static lv_obj_t *s_history_empty;
+
+static void history_page_refresh(void)
+{
+    if (!s_history_tile) return;
+    int n = muse_history_count();
+    if (s_history_empty) lv_obj_set_flag(s_history_empty, LV_OBJ_FLAG_HIDDEN, n > 0);
+    char text[MUSE_HISTORY_TEXT_MAX];
+    for (int i = 0; i < MUSE_HISTORY_MAX; i++) {
+        bool show = i < n && muse_history_get(i, text, sizeof(text));
+        lv_obj_set_flag(s_history_rows[i], LV_OBJ_FLAG_HIDDEN, !show);
+        if (show && strcmp(lv_label_get_text(s_history_rows[i]), text) != 0) {
+            lv_label_set_text(s_history_rows[i], text);
+        }
+    }
+}
+
+static void build_history_page(lv_obj_t *tile)
+{
+    lv_obj_set_scrollbar_mode(tile, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_style_bg_color(tile, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(tile, LV_OPA_COVER, 0);
+
+    lv_obj_t *title = make_label(tile, caption_font(), COLOR_ACCENT);
+    lv_label_set_text(title, "최근 답변");
+    lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 16, 10);
+
+    /* The rows scroll vertically inside the tile; horizontal drags chain
+     * to the tileview, so swiping back to the face still works. */
+    lv_obj_t *list = lv_obj_create(tile);
+    lv_obj_remove_style_all(list);
+    lv_obj_set_size(list, s_w - 28, s_h - 52);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 40);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(list, 8, 0);
+    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+
+    s_history_empty = make_label(list, caption_font(), COLOR_DIM);
+    lv_label_set_text(s_history_empty, "아직 답변이 없어요.");
+    lv_obj_set_width(s_history_empty, s_w - 28);
+    lv_obj_set_style_text_align(s_history_empty, LV_TEXT_ALIGN_LEFT, 0);
+
+    for (int i = 0; i < MUSE_HISTORY_MAX; i++) {
+        lv_obj_t *row = make_label(list, caption_font(), COLOR_CAPTION);
+        lv_obj_set_width(row, s_w - 28);
+        lv_label_set_long_mode(row, LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_style_text_align(row, LV_TEXT_ALIGN_LEFT, 0);
+        lv_obj_set_style_text_line_space(row, 2, 0);
+        muse_theme_set_style_bg_color(row, lv_color_hex(COLOR_METER_OFF), 0);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(row, 8, 0);
+        lv_obj_set_style_pad_all(row, 8, 0);
+        s_history_rows[i] = row;
+    }
+    history_page_refresh();
+}
+#endif
+
 static void build_screen(void)
 {
 #if CONFIG_MUSE_LATIN_FONT
@@ -2787,7 +3281,12 @@ static void build_screen(void)
         lv_obj_set_style_bg_opa(s_tv, LV_OPA_COVER, 0);
         lv_obj_set_scrollbar_mode(s_tv, LV_SCROLLBAR_MODE_OFF);
         bool left_pages = s_home;   /* pages left of the face or home */
-#if CONFIG_MUSE_LATEST_REPLY
+#if CONFIG_MUSE_HISTORY_PAGE
+        /* History <- swipe right - face - swipe left -> Settings. */
+        s_history_tile = lv_tileview_add_tile(s_tv, 0, 0, LV_DIR_RIGHT);
+        left_pages = true;
+        s_face = lv_tileview_add_tile(s_tv, 1, 0, LV_DIR_HOR);
+#elif CONFIG_MUSE_LATEST_REPLY
         /* The latest reply first (column 0, muse_latest_reply.c); on the v1.0
          * home, Status between it and the home. */
         muse_latest_reply_build(s_tv, caption_font_for);
@@ -2815,12 +3314,15 @@ static void build_screen(void)
          * shows as a different-coloured square around the character. */
         muse_theme_set_style_bg_color(s_face, lv_color_black(), 0);
         lv_obj_set_style_bg_opa(s_face, LV_OPA_COVER, 0);
-#if CONFIG_MUSE_LATEST_REPLY
+#if CONFIG_MUSE_LATEST_REPLY || CONFIG_MUSE_HISTORY_PAGE
         s_settings = lv_tileview_add_tile(s_tv, s_home ? 3 : 2, 0, LV_DIR_LEFT);
 #else
         s_settings = lv_tileview_add_tile(s_tv, s_home ? 2 : 1, 0, LV_DIR_LEFT);
 #endif
         lv_obj_add_event_cb(s_tv, tile_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
+#if CONFIG_MUSE_HISTORY_PAGE
+        build_history_page(s_history_tile);
+#endif
         face = s_face;
         if (left_pages) {
             lv_obj_update_layout(s_tv);
@@ -2993,6 +3495,9 @@ static void build_screen(void)
 #endif
 
     s_caption_lbl = make_label(face, font_pick(caption_font(), &lv_font_unscii_8), COLOR_CAPTION);
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_LCD_35 || CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+    cap_fx_build(face);   /* dots + scrollback; on the home it rides the reply label */
+#endif
 #if CONFIG_MUSE_EMOJI
     if (!s_small) {
         /* Captions and replies here are in caption_font(), which draws the
@@ -3017,7 +3522,11 @@ static void build_screen(void)
          * on a landscape screen with the height for them, such as the
          * BOX-3's 320x240 (set_caption_font). */
         s_cjk_lines = !s_tall && s_h >= 200 ? 2 : 1;
-        muse_state_set_cjk_page((SMALL_BAND_W - 2 * CJK_BAND_PAD) / lv_font_get_glyph_width(caption_font(), 'M', ' '),
+        /* +1 px a column: lv_font_get_glyph_width rounds Noto KR's
+         * 14.75 px advance to 15, and a full line of mixed wide
+         * glyphs re-wrapped in the label, where DOTS ate the rest
+         * of the sentence. */
+        muse_state_set_cjk_page((SMALL_BAND_W - 2 * CJK_BAND_PAD) / (lv_font_get_glyph_width(caption_font(), 0xAC00, 0) + 1),
                                 s_cjk_lines);
 #endif
 #if CONFIG_MUSE_LATIN_FONT
@@ -3065,7 +3574,7 @@ static void build_screen(void)
              * but its pages without any show in Montserrat, so every page keeps
              * Montserrat's rows, and the pager its pixel widths too. */
 #if CONFIG_MUSE_CJK_FONT
-            muse_state_set_cjk_page(w / lv_font_get_glyph_width(caption_font(), 'M', ' '), lines);
+            muse_state_set_cjk_page(w / lv_font_get_glyph_width(caption_font(), 0xAC00, 0), lines);
 #endif
 #if CONFIG_MUSE_LATIN_FONT
             muse_state_set_latin_page(w / lv_font_get_glyph_width(&muse_font_latin_16, 'M', ' '), lines);
@@ -3115,6 +3624,9 @@ static void build_screen(void)
 static void on_cover_event(lv_event_t *e)
 {
     if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
+        if (muse_board->no_touch_wake) {
+            return;   /* buttons only: the cover stays, the screen stays dark */
+        }
         /* Wake on touch; keep the (now clear) cover until release so the tap
          * doesn't land on whatever is underneath. */
         muse_state_set_asleep(false);
@@ -3695,8 +4207,8 @@ static void build_overlays(void)
     /* Page dots: Status, home, Settings on the v1.0 home; else face, Settings;
      * the latest reply's first (CONFIG_MUSE_LATEST_REPLY). Sized and placed
      * 8 px on a 20 px pitch at 466. */
-#if CONFIG_MUSE_LATEST_REPLY
-    const int latest = 1;
+#if CONFIG_MUSE_LATEST_REPLY || CONFIG_MUSE_HISTORY_PAGE
+    const int latest = 1;   /* the page left of the face: latest reply, or history */
 #else
     const int latest = 0;
 #endif
@@ -4067,13 +4579,15 @@ static void update_chrome(float now)
         if (s_home && s_status && scroll_x < face_x && scroll_x > lv_obj_get_x(s_status) - s_w) {
             muse_status_tick();
         }
-        /* The menu (and Status) close to the home after 30 s untouched;
-         * the latest reply is a page to read, not a menu: it stays. */
-        bool reading = false;
-#if CONFIG_MUSE_LATEST_REPLY
-        reading = active == muse_latest_reply_tile();
+        /* Pages left or right of the face close back to it after 30 s
+         * untouched -- the latest reply and history too: pressing "New
+         * reply" used to latch the page there for good, never returning
+         * to standby. Scrolling counts as activity, so reading on with
+         * a touch now and then keeps the page. */
+#if CONFIG_MUSE_HISTORY_PAGE
+        if (active == s_history_tile) history_page_refresh();
 #endif
-        if (active != s_face && !reading && ui_inactive_ms() > MENU_IDLE_CLOSE_MS) {
+        if (active != s_face && ui_inactive_ms() > MENU_IDLE_CLOSE_MS) {
             muse_settings_ui_go_home();
             muse_ui_show_face();
         }
@@ -4269,11 +4783,15 @@ static void update_chrome(float now)
         } else {
             code[0] = 0;
         }
-        if (strcmp(code, lv_label_get_text(s_pair_code)) != 0 || strcmp(title, lv_label_get_text(s_pair_title)) != 0 ||
-            strcmp(hint, lv_label_get_text(s_pair_hint)) != 0 || lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN)) {
-            lv_label_set_text(s_pair_code, code);
-            lv_label_set_text(s_pair_title, title);
-            lv_label_set_text(s_pair_hint, hint);
+        const char *shown_code = muse_lang_menu(code), *shown_title = muse_lang_menu(title);
+        const char *shown_hint = muse_lang_menu(hint);
+        if (strcmp(shown_code, lv_label_get_text(s_pair_code)) != 0 ||
+            strcmp(shown_title, lv_label_get_text(s_pair_title)) != 0 ||
+            strcmp(shown_hint, lv_label_get_text(s_pair_hint)) != 0 ||
+            lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN)) {
+            lv_label_set_text(s_pair_code, shown_code);
+            lv_label_set_text(s_pair_title, shown_title);
+            lv_label_set_text(s_pair_hint, shown_hint);
             if (upd == 2) {
                 /* "Installing": drawn now (the restart is waiting on it). */
                 lv_obj_remove_flag(s_pair, LV_OBJ_FLAG_HIDDEN);
@@ -4288,10 +4806,11 @@ static void update_chrome(float now)
         /* What happens if it isn't: the power chip's long press is ROM
          * download mode (the physical recovery tier, kept as it is). */
         const char *hint = s_small ? "Power on" : "4 s starts update mode";
-        if (strcmp("Let go", lv_label_get_text(s_pair_code)) != 0 || strcmp(hint, lv_label_get_text(s_pair_hint)) != 0) {
-            lv_label_set_text(s_pair_code, "Let go");
-            lv_label_set_text(s_pair_title, "Power");
-            lv_label_set_text(s_pair_hint, hint);
+        if (strcmp(muse_lang_menu("Let go"), lv_label_get_text(s_pair_code)) != 0 ||
+            strcmp(muse_lang_menu(hint), lv_label_get_text(s_pair_hint)) != 0) {
+            lv_label_set_text(s_pair_code, muse_lang_menu("Let go"));
+            lv_label_set_text(s_pair_title, muse_lang_menu("Power"));
+            lv_label_set_text(s_pair_hint, muse_lang_menu(hint));
         }
     } else if (b.passkey || confirm) {
         char code[24], hint[40];
@@ -4526,6 +5045,17 @@ static void update_status(muse_mode_t mode, float now)
 {
     uint32_t accent = muse_pixel_accent(mode);
     const char *name = mode == MUSE_MODE_IDLE ? s_idle_name : MODE_NAMES[mode];
+#if CONFIG_MUSE_UI_LANG_KO
+    /* Korean names the turn's phases where English leaves them to the
+     * avatar and the ring (muse_lang.c STATUS). */
+    if (mode == MUSE_MODE_LISTENING) {
+        name = "Listening";
+    } else if (mode == MUSE_MODE_THINKING) {
+        name = "Thinking";
+    } else if (mode == MUSE_MODE_SPEAKING) {
+        name = "Speaking";
+    }
+#endif
 #if CONFIG_MUSE_TAP_TO_INTERRUPT
     if (muse_board->touch && speaking_hands_free() && s_canvas && !lv_obj_has_flag(s_canvas, LV_OBJ_FLAG_HIDDEN)) {
         name = s_interrupt_sent ? "Interrupting..." : "Tap to interrupt";
@@ -4778,6 +5308,11 @@ static void update_status(muse_mode_t mode, float now)
         if (answer >= 0 && muse_voice_in_call()) {
             shown = live_caption_tail(shown, &s_answers[answer], lv_obj_get_style_text_font(lbl, 0));
         }
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_LCD_35 || CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+        if (lbl == s_caption_lbl || (s_home && lbl == s_reply_lbl)) {
+            cap_fx_on_fresh(shown, activity, mode, now);
+        }
+#endif
         lv_label_set_text(lbl, shown);
         if (answer == ANSWER_READ) {
             const answer_layout_t *l = &s_answers[answer];
@@ -4814,6 +5349,9 @@ static void update_status(muse_mode_t mode, float now)
         apply_text_size();
         set_full_reply(s_caption_shown && (mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING));
     }
+#endif
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_LCD_35 || CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+    cap_fx_tick(mode, caption, activity, now);
 #endif
     update_power(now);
 }
@@ -5000,6 +5538,10 @@ void muse_ui_page_name(char *buf, size_t n)
     } else if (lv_tileview_get_tile_active(s_tv) == muse_latest_reply_tile()) {
         strlcpy(buf, "latest_reply", n);
 #endif
+#if CONFIG_MUSE_HISTORY_PAGE
+    } else if (lv_tileview_get_tile_active(s_tv) == s_history_tile) {
+        strlcpy(buf, "history", n);
+#endif
     } else if (lv_tileview_get_tile_active(s_tv) != s_settings) {
         strlcpy(buf, "face", n);
     } else if (muse_settings_ui_in_subpage()) {
@@ -5065,9 +5607,9 @@ static void volume_watch(void)
         int v = muse_settings_speaker_on() ? muse_settings_volume() : 0;
         char caption[96];
         if (v) {
-            snprintf(caption, sizeof(caption), muse_lang_message("%s: %d%%"), by, v);
+            snprintf(caption, sizeof(caption), muse_lang_message("%s: %d%%"), muse_lang_message(by), v);
         } else {
-            snprintf(caption, sizeof(caption), muse_lang_message("%s: muted"), by);
+            snprintf(caption, sizeof(caption), muse_lang_message("%s: muted"), muse_lang_message(by));
         }
         /* A local notification takes the caption briefly, then research can resume. */
         muse_state_set_hint(caption);
@@ -5189,7 +5731,25 @@ static void frame_tick_body(void)
     }
     if (s_tv && lv_obj_get_scroll_x(s_tv) != lv_obj_get_x(s_face)) {
         /* Off screen, or sliding to or from settings: hold still so the
-         * slide gets the whole frame time. */
+         * slide gets the whole frame time. But a slide that never
+         * settles (the return animation interrupted, a partial swipe
+         * left between tiles) must not hold the face frozen for good
+         * while the chrome/clock above keeps ticking: with no finger
+         * down and the face the active tile, snap the scroll home. */
+        static float s_scroll_stuck_since;
+        bool finger = s_indev && lv_indev_get_state(s_indev) == LV_INDEV_STATE_PRESSED;
+        if (!finger && lv_tileview_get_tile_active(s_tv) == s_face) {
+            if (!s_scroll_stuck_since) {
+                s_scroll_stuck_since = now;
+            } else if (now - s_scroll_stuck_since > 1.0f) {
+                ESP_LOGW(TAG, "tileview scroll stuck at %d (face %d): snapping home",
+                         (int)lv_obj_get_scroll_x(s_tv), (int)lv_obj_get_x(s_face));
+                lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
+                s_scroll_stuck_since = 0;
+            }
+        } else {
+            s_scroll_stuck_since = 0;
+        }
         return;
     }
 
@@ -5647,6 +6207,11 @@ void muse_ui_goto(const char *page)
     lv_display_trigger_activity(NULL);   /* counts as a touch for the menu's 30 s close */
     if (!strcmp(page, "status") && s_status) {
         lv_tileview_set_tile(s_tv, s_status, LV_ANIM_OFF);
+#if CONFIG_MUSE_HISTORY_PAGE
+    } else if (!strcmp(page, "history") && s_history_tile) {
+        history_page_refresh();
+        lv_tileview_set_tile(s_tv, s_history_tile, LV_ANIM_OFF);
+#endif
     } else if (!strncmp(page, "settings", 8)) {
         lv_tileview_set_tile(s_tv, s_settings, LV_ANIM_OFF);
         muse_settings_ui_go_home();

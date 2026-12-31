@@ -71,6 +71,7 @@ menu "Muse"
             local feedback. This does not provide a personal face or mouth rig.
             No camera view, Wi-Fi listener, or video transport is enabled.
 
+
     config MUSE_AVATAR_CALL_PLAYBACK
         bool "Keep avatar clips moving during voice calls (experimental)"
         depends on MUSE_AVATAR_ANIMATIONS && MUSE_REALTIME_VOICE
@@ -114,6 +115,17 @@ menu "Muse"
             Swipe right from Main to reread the latest received answer.
             Keeps up to 32 KiB in PSRAM until reboot; receiver message slots
             use 256 KiB. No conversation text is written to flash.
+
+    config MUSE_HISTORY_PAGE
+        bool "History page left of the face"
+        depends on MUSE_BOARD_WAVESHARE_S3_LCD_35 && SPIRAM
+        default n
+        help
+            Swipe right from the face to reread the recent replies
+            (the muse_history ring, newest first, up to 8). The ring
+            itself is already resident; this only adds the tile and
+            its labels. devices/sdkconfig.muse-s3lcd35-sdcard turns
+            it on.
 
     config MUSE_SETTINGS_RESTART_HOOKS
         bool "The firmware reports the last reset and restarts for Settings"
@@ -706,9 +718,21 @@ menu "Muse"
             rarer characters and Korean show as boxes. Takes about 910 KB of
             flash, against about 1.2 MB. E-paper boards draw Unifont only.
 
+    config MUSE_CJK_FONT_NOTO_KR
+        bool "Draw Korean captions with Noto Sans KR instead of Unifont"
+        depends on MUSE_CJK_FONT && !MUSE_CJK_FONT_NOTO && !MUSE_UI_FREEINK
+        default n
+        help
+            Anti-aliased Noto Sans KR Medium at 16 px, 2 bpp, in place of
+            Unifont's 1-bit bitmaps. Covers ASCII, punctuation, kana,
+            fullwidth forms, Hangul jamo and the 2,350 KS X 1001 Hangul
+            syllables; rarer syllables and CJK ideographs show as boxes.
+            About 190 KB of flash, against Unifont's about 1.2 MB, which
+            on PSRAM-XIP builds is also about 1 MB of PSRAM heap back.
+
     config MUSE_CJK_FONT_NOTO_TC
         bool "Draw CJK captions with Noto Sans TC (Traditional Chinese) instead of Unifont"
-        depends on MUSE_CJK_FONT && !MUSE_CJK_FONT_NOTO && !MUSE_CJK_FONT_24 && !MUSE_UI_FREEINK
+        depends on MUSE_CJK_FONT && !MUSE_CJK_FONT_NOTO && !MUSE_CJK_FONT_NOTO_KR && !MUSE_CJK_FONT_24 && !MUSE_UI_FREEINK
         default n
         help
             Anti-aliased Noto Sans TC Medium at 16 px in place of Unifont's
@@ -720,7 +744,7 @@ menu "Muse"
 
     config MUSE_CJK_FONT_24
         bool "Draw Korean captions at 24 px with Noto Sans KR"
-        depends on MUSE_CJK_FONT && !MUSE_CJK_FONT_NOTO && MUSE_BOARD_ESP_MOSAICO
+        depends on MUSE_CJK_FONT && !MUSE_CJK_FONT_NOTO && !MUSE_CJK_FONT_NOTO_KR && MUSE_BOARD_ESP_MOSAICO
         default n
         select LV_FONT_FMT_TXT_LARGE
         help
@@ -733,6 +757,22 @@ menu "Muse"
             lines and layout sized for it: the ESP-Mosaico's, the one board
             that offers it. Takes about 1.5 MB of flash. Selects LVGL's
             large font format for the font's bitmap offsets.
+
+    config MUSE_HOME_CJK24
+        bool "Home clock/date larger, weekday in 24 px Noto Sans KR"
+        depends on MUSE_CJK_FONT && !MUSE_CJK_FONT_24
+        default n
+        select LV_FONT_FMT_TXT_LARGE
+        help
+            Compiles a weekday-only subset of the 24 px Noto Sans KR font
+            (seven glyphs, a few KB) in addition to the 16 px caption
+            fallback, only as the home date line's CJK fallback (the
+            weekday glyph beside 36 px digits). The clock itself stays
+            Montserrat 48 unscaled: transform scaling needs a layer buffer
+            per redraw and broke under PSRAM pressure.
+            Captions keep the 16 px font. The full 24 px font must not be
+            used here: on PSRAM-XIP builds its ~1.5 MB of rodata comes out
+            of the PSRAM heap and starves TLS/LVGL.
 
     config MUSE_LATIN_FONT
         bool "Show Vietnamese and other accented letters in captions"
@@ -801,6 +841,15 @@ menu "Muse"
             help
                 Also translates the touch boards' settings pages and the
                 latest-reply page.
+
+        config MUSE_UI_LANG_KO
+            bool "Korean"
+            select MUSE_CJK_FONT
+            help
+                The state label, the firmware's own captions, the
+                pairing card and the options picker in Korean, drawn
+                with the CJK caption font (Hangul syllables). The
+                touch boards' settings pages stay in English.
     endchoice
 
     choice MUSE_JC3248W535_MIC

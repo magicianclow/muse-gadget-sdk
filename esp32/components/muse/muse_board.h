@@ -107,6 +107,7 @@ typedef struct {
     bool keyboard;          /* dedicated menu navigation keys */
     bool pairing_on_screen; /* a talk press never confirms pairing: the on-screen Confirm (or a confirm key) does */
     bool app_touch_exit; /* show a firmware-owned Close control in the app view */
+    bool no_touch_wake;     /* a touch on the dark screen doesn't wake it: buttons only */
     const char *talk_button;    /* where the buttons are, for captions: "top" */
     const char *aux_button;     /* "bottom" */
     const char *wake_button;    /* wakes it from power off, if not aux_button: "K0" */

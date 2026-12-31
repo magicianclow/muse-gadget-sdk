@@ -1,0 +1,29 @@
+# 32 MB partition table for the AMOLED-1.75C custom BLE gadget build:
+# 8 MB OTA slots (the custom binary outgrew the stock 4 MB slot).
+# Load after devices/sdkconfig.muse-waveshare-s3-175c-gadget.
+# Changing the table needs a full USB flash once (idf.py flash writes
+# the table); OTA updates keep whatever table the board already has.
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_muse_32mb.csv"
+
+# Home clock/date at the size the 466 px layout was drawn for (46 px
+# digits): without these the W175 falls back to Montserrat 28 and the
+# clock looks tiny. Date at 36 keeps the 46:28 balance.
+CONFIG_LV_FONT_MONTSERRAT_36=y
+CONFIG_LV_FONT_MONTSERRAT_48=y
+# Home clock 1.25x and the date weekday in 24 px Noto Sans KR (the 16 px
+# caption fallback looked tiny beside the 36 px date digits).
+CONFIG_MUSE_HOME_CJK24=y
+# Push-to-talk over Wi-Fi first (Edge TTS replies on the gadget speaker);
+# only when the Wi-Fi path cannot start a turn right now (Wi-Fi down or the
+# VM session reconnecting) does a ready BLE client take the press, so a
+# Wi-Fi rejoin never stalls PTT while the phone is connected. (AUTO would
+# hand every press to the BLE client, and the phone app then plays the
+# reply on the phone instead of streaming it back to the gadget.)
+CONFIG_MUSE_GADGET_BLE_ROUTE_WIFI_FIRST=y
+# Korean captions in Noto Sans KR (KS X 1001 subset, ~190 KB) instead of
+# Unifont (~1.2 MB of PSRAM heap on this PSRAM-XIP build).
+CONFIG_MUSE_CJK_FONT_NOTO_KR=y
+
+# Korean UI strings (state line, firmware captions, pairing card,
+# options picker), as on the 3.5C. Settings pages stay English.
+CONFIG_MUSE_UI_LANG_KO=y

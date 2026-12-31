@@ -29,6 +29,13 @@ mg_route_t mg_route_decide(mg_policy_t policy, const mg_route_inputs_t *in)
     bool held = in->client_connected && in->held_ok && !ble;
     /* The queue is for clips recorded while no client is connected. */
     bool queue = in->queue_available && in->queue_enabled && !in->client_connected;
+    /* Wi-Fi first: only fall through to the BLE client when the Wi-Fi
+     * path cannot start a turn right now (Wi-Fi down, or the VM session
+     * still reconnecting) -- never wait on a Wi-Fi rejoin while a ready
+     * BLE client could take the press. */
+    if (policy == MG_POLICY_WIFI_FIRST && in->wifi_ready) {
+        return MG_ROUTE_WIFI;
+    }
     if (ble) {
         return MG_ROUTE_BLE;
     }

@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "nvs.h"
 
 static const char *TAG = "muse_history";
 
@@ -31,8 +32,25 @@ static bool ensure(void)
             ESP_LOGW(TAG, "no PSRAM for history");
             return false;
         }
-        ESP_LOGI(TAG, "history ready: %d x %d B in PSRAM",
-                 MUSE_HISTORY_MAX, MUSE_HISTORY_TEXT_MAX);
+        /* Restore across reboots: a crash/OOM restart otherwise leaves
+         * only the newest reply in the ring. */
+        nvs_handle_t h;
+        if (nvs_open("muse_hist", NVS_READONLY, &h) == ESP_OK) {
+            int32_t head = 0, count = 0;
+            size_t blob = (size_t)MUSE_HISTORY_MAX * MUSE_HISTORY_TEXT_MAX;
+            if (nvs_get_i32(h, "head", &head) == ESP_OK &&
+                nvs_get_i32(h, "count", &count) == ESP_OK &&
+                head >= 0 && head < MUSE_HISTORY_MAX &&
+                count >= 0 && count <= MUSE_HISTORY_MAX &&
+                nvs_get_blob(h, "slots", s_slots, &blob) == ESP_OK &&
+                blob == (size_t)MUSE_HISTORY_MAX * MUSE_HISTORY_TEXT_MAX) {
+                s_head = head;
+                s_count = count;
+            }
+            nvs_close(h);
+        }
+        ESP_LOGI(TAG, "history ready: %d x %d B in PSRAM, count=%d",
+                 MUSE_HISTORY_MAX, MUSE_HISTORY_TEXT_MAX, s_count);
     }
     return true;
 }
@@ -75,11 +93,36 @@ void muse_history_add(const char *text)
     if (s_count < MUSE_HISTORY_MAX) {
         s_count++;
     }
+    ESP_LOGI(TAG, "history add: count=%d len=%u", s_count, (unsigned)len);
+    /* Snapshot under the lock, commit outside it: an NVS flash commit
+     * can take long enough that holding the lock through it stalls the
+     * UI task's history reads (the screen froze after a long reply). */
+    static char *snap;
+    if (!snap) {
+        snap = heap_caps_malloc((size_t)MUSE_HISTORY_MAX * MUSE_HISTORY_TEXT_MAX,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    int head = s_head, count = s_count;
+    if (snap) {
+        memcpy(snap, s_slots, (size_t)MUSE_HISTORY_MAX * MUSE_HISTORY_TEXT_MAX);
+    }
     xSemaphoreGive(s_lock);
+    if (snap) {
+        nvs_handle_t h;
+        if (nvs_open("muse_hist", NVS_READWRITE, &h) == ESP_OK) {
+            nvs_set_i32(h, "head", head);
+            nvs_set_i32(h, "count", count);
+            nvs_set_blob(h, "slots", snap,
+                         (size_t)MUSE_HISTORY_MAX * MUSE_HISTORY_TEXT_MAX);
+            nvs_commit(h);
+            nvs_close(h);
+        }
+    }
 }
 
 int muse_history_count(void)
 {
+    ensure();
     return s_count;
 }
 

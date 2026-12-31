@@ -36,11 +36,17 @@
  * giving up on Edge and using the Google fallback.
  *
  * Power: on the target board, loud playback at high volume right
- * after the fetch shut the board down completely (PMU protection,
- * PWR needed to restart); lowering the volume avoided it. So TTS
- * playback is volume-guarded: the codec volume starts low, ramps
- * up as MP3 is read, and is capped at TTS_VOL_CAP for the reply,
- * then restored to the Settings volume afterwards.
+ * after the fetch once shut the board down completely on USB power
+ * (PMU protection, PWR needed to restart), so playback used to be
+ * volume-guarded: the codec volume started low, ramped up as MP3
+ * was read, and was capped for the reply. That guard was removed
+ * on 2026-12-30 at the owner's request: a reply now plays at the
+ * Settings volume from the first sample. The risk it guarded
+ * against returns with it: at a high Settings volume on a weak
+ * USB supply the board may shut down when a loud reply starts.
+ * If that recurs, lower the volume or use a stronger supply; the
+ * guard's shape is in this file's history (start 25, cap 55, ramp
+ * over the first 8192 MP3 bytes read, restore afterwards).
  *
  * Memory: internal RAM is the bottleneck on the target board, so the
  * text copy, the MP3 ring, URLs and SSML all live in PSRAM. Internal
@@ -68,14 +74,11 @@
 #include "esp_netif_sntp.h"
 #include "esp_sntp.h"
 #include "esp_random.h"
-#include "esp_timer.h"
 #include "esp_websocket_client.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
-#include "muse_audio.h"
 #include "muse_clock.h"
-#include "muse_settings.h"
 #include "muse_tts.h"
 
 static const char *TAG = "muse_tts_edge";
@@ -93,9 +96,6 @@ static const char *TAG = "muse_tts_edge";
 #define CLOCK_WAIT_MS   10000  /* first wait for SNTP sync before Edge */
 #define CLOCK_WAIT_LATER_MS 2000  /* later replies: SNTP may land meanwhile */
 #define CLOCK_FLOOR     1700000000  /* 2023-11: below this, not synced */
-#define TTS_VOL_CAP     55     /* max codec volume while a reply plays */
-#define TTS_VOL_START   25     /* codec volume at reply start (ramp) */
-#define TTS_RAMP_BYTES  8192   /* MP3 bytes read to ramp start -> cap */
 
 static char *s_text;            /* PSRAM, TEXT_CAP */
 static uint8_t *s_ring;         /* PSRAM, RING_SIZE */
@@ -110,73 +110,6 @@ static size_t s_total;          /* MP3 bytes fetched for this request (worker) *
 static bool s_http_bad;         /* non-200 seen for the current chunk (worker) */
 static bool s_clock_waited;      /* already did the long SNTP wait this boot */
 static bool s_sntp_started;      /* we started the SNTP client */
-static int s_vol_saved = -1;     /* Settings volume before the guard, -1: off */
-static int s_vol_target;         /* capped volume this reply ramps to */
-static int s_vol_applied = -1;   /* last volume the guard set */
-static size_t s_read_total;      /* MP3 bytes read this reply (ramp) */
-static esp_timer_handle_t s_vol_timer;  /* restores volume after playback */
-
-/* Ends the volume guard: back to the current Settings volume (which
- * respects a volume change the user made during playback). */
-static void vol_guard_end(void)
-{
-    if (s_vol_saved < 0) {
-        return;
-    }
-    s_vol_saved = -1;
-    s_vol_applied = -1;
-    muse_audio_set_volume(muse_settings_volume());
-}
-
-static void vol_restore_cb(void *arg)
-{
-    (void)arg;
-    vol_guard_end();
-}
-
-/* Starts the volume guard for a reply: codec volume drops to
- * TTS_VOL_START (or the Settings volume if lower) and edge_read()
- * ramps it up to min(Settings, TTS_VOL_CAP). */
-static void vol_guard_begin(void)
-{
-    if (s_vol_timer) {
-        esp_timer_stop(s_vol_timer);
-    }
-    int vol = muse_settings_volume();
-    s_vol_saved = vol;
-    s_vol_target = vol > TTS_VOL_CAP ? TTS_VOL_CAP : vol;
-    s_read_total = 0;
-    int start = vol > TTS_VOL_START ? TTS_VOL_START : vol;
-    s_vol_applied = start;
-    muse_audio_set_volume(start);
-    if (vol > TTS_VOL_CAP) {
-        ESP_LOGI(TAG, "TTS volume capped %d -> %d (ramp from %d)",
-                 vol, s_vol_target, start);
-    }
-}
-
-/* Schedules the volume restore for when playback should be over:
- * the fetched MP3 at ~48 kbps plus slack. A new reply or a cancel
- * stops the timer and re-guards/restores immediately. */
-static void vol_guard_schedule_restore(void)
-{
-    if (s_vol_saved < 0) {
-        return;
-    }
-    if (!s_vol_timer) {
-        const esp_timer_create_args_t args = {
-            .callback = vol_restore_cb,
-            .name = "tts_vol",
-        };
-        if (esp_timer_create(&args, &s_vol_timer) != ESP_OK) {
-            vol_guard_end();
-            return;
-        }
-    }
-    uint64_t secs = (uint64_t)s_total * 8 / 48000 + 3;
-    esp_timer_stop(s_vol_timer);
-    esp_timer_start_once(s_vol_timer, secs * 1000000);
-}
 
 static bool ensure_buffers(void)
 {
@@ -1031,9 +964,6 @@ static void worker(void *arg)
                                                : MUSE_TTS_FAILED);
         }
     }
-    if (atomic_load(&s_gen) == gen) {
-        vol_guard_schedule_restore();
-    }
     atomic_store(&s_active, false);
     vTaskDelete(NULL);
 }
@@ -1056,14 +986,12 @@ static bool edge_start(const char *text)
     unsigned gen = atomic_fetch_add(&s_gen, 1) + 1;
     atomic_store(&s_state, MUSE_TTS_RUNNING);
     atomic_store(&s_active, true);
-    vol_guard_begin();
     if (xTaskCreate(worker, "tts_edge", WORKER_STACK,
                     (void *)(uintptr_t)gen, 4, NULL) != pdPASS) {
         ESP_LOGW(TAG, "worker task failed (internal free %u)",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
         atomic_store(&s_active, false);
         atomic_store(&s_state, MUSE_TTS_IDLE);
-        vol_guard_end();
         return false;
     }
     return true;
@@ -1081,18 +1009,6 @@ static size_t edge_read(uint8_t *buf, size_t len)
         memcpy(buf + first, s_ring, take - first);
     }
     atomic_store(&s_tail, (tail + take) % RING_SIZE);
-    if (s_vol_saved >= 0 && take) {
-        s_read_total += take;
-        size_t r = s_read_total > TTS_RAMP_BYTES ? TTS_RAMP_BYTES
-                                                 : s_read_total;
-        int start = s_vol_saved > TTS_VOL_START ? TTS_VOL_START
-                                                : s_vol_saved;
-        int vol = start + (s_vol_target - start) * (int)r / TTS_RAMP_BYTES;
-        if (vol != s_vol_applied) {
-            s_vol_applied = vol;
-            muse_audio_set_volume(vol);
-        }
-    }
     return take;
 }
 
@@ -1105,10 +1021,6 @@ static void edge_cancel(void)
 {
     atomic_fetch_add(&s_gen, 1);
     atomic_store(&s_state, MUSE_TTS_IDLE);
-    if (s_vol_timer) {
-        esp_timer_stop(s_vol_timer);
-    }
-    vol_guard_end();
 }
 
 void muse_tts_edge_register(void)
@@ -1120,5 +1032,5 @@ void muse_tts_edge_register(void)
         .cancel = edge_cancel,
     };
     muse_tts_set_provider(&provider);
-    ESP_LOGI(TAG, "Edge TTS (ko-KR-SunHiNeural) provider registered");
+    ESP_LOGI(TAG, "Edge TTS (ko-KR-SunHiNeural) provider registered, no volume ramp/cap");
 }

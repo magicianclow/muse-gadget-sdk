@@ -139,12 +139,19 @@ if(CONFIG_MUSE_ENABLED)
     list(APPEND srcs "muse_chat_text.c")
     if(CONFIG_MUSE_CJK_FONT_NOTO)
         list(APPEND srcs "fonts/muse_font_cjk_noto_16.c")   # captions' CJK fallback
+    elseif(CONFIG_MUSE_CJK_FONT_NOTO_KR)
+        list(APPEND srcs "fonts/muse_font_cjk_noto_kr_16.c")   # KS X 1001 subset
     elseif(CONFIG_MUSE_CJK_FONT_NOTO_TC)
         list(APPEND srcs "fonts/muse_font_cjk_noto_tc_16.c")   # the same, Traditional Chinese
     elseif(CONFIG_MUSE_CJK_FONT_24)
         list(APPEND srcs "fonts/muse_font_cjk_24.c")   # 24 px Korean caption font
     elseif(CONFIG_MUSE_CJK_FONT)
         list(APPEND srcs "fonts/muse_font_cjk_16.c")
+    endif()
+    if(CONFIG_MUSE_HOME_CJK24)
+        # Weekday glyphs only: the full 24 px font is ~1.5 MB of rodata,
+        # which on PSRAM-XIP builds comes straight out of the PSRAM heap.
+        list(APPEND srcs "fonts/muse_font_weekday_24.c")
     endif()
     if(CONFIG_MUSE_LATIN_FONT)
         list(APPEND srcs "fonts/muse_font_latin_16.c")   # captions with accented letters

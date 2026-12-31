@@ -77,7 +77,12 @@ DECLARE(368, value, value)   /* small at value's 22 px */
 
 /* Other boards: LVGL's built-in sizes nearest the reference (capitals about
  * 0.7 of the size). */
-static const muse_type_t BUILTIN_LARGE = { BUILTIN_TIME, &lv_font_montserrat_28, &lv_font_montserrat_20,
+#if LV_FONT_MONTSERRAT_36
+#define BUILTIN_DATE &lv_font_montserrat_36
+#else
+#define BUILTIN_DATE &lv_font_montserrat_28
+#endif
+static const muse_type_t BUILTIN_LARGE = { BUILTIN_TIME, BUILTIN_DATE, &lv_font_montserrat_20,
                                            &lv_font_montserrat_28, &lv_font_montserrat_20,
                                            &lv_font_montserrat_20, &lv_font_montserrat_16,
                                            &lv_font_montserrat_28, BUILTIN_TIME };

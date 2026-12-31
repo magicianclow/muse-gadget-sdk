@@ -37,7 +37,8 @@ GADGET_NAME = "MuseGadget-A1B2C3"
 # Each language's tables, and the Montserrat letter fonts its menu falls back on.
 LANGUAGES = {
     "vi": ("#if CONFIG_MUSE_UI_LANG_VI\n", "#elif CONFIG_MUSE_UI_LANG_PT_BR\n", "muse_font_vi", (12, 14, 20, 28)),
-    "pt_br": ("#elif CONFIG_MUSE_UI_LANG_PT_BR\n", "#endif /* language tables */", "muse_font_pt", (12, 14, 16, 20, 28)),
+    "pt_br": ("#elif CONFIG_MUSE_UI_LANG_PT_BR\n", "#elif CONFIG_MUSE_UI_LANG_KO\n", "muse_font_pt", (12, 14, 16, 20, 28)),
+    "ko": ("#elif CONFIG_MUSE_UI_LANG_KO\n", "#endif /* language tables */", "muse_font_cjk_16", (16,)),
 }
 
 
@@ -65,7 +66,8 @@ class LangTest(unittest.TestCase):
     def test_english_is_still_in_the_code(self) -> None:
         code = "".join(
             p.read_text(encoding="utf-8")
-            for p in sorted(MUSE.glob("*.c*"))
+            for pattern in ("*.c", "*.cpp", "*.h", "boards/*.c")
+            for p in sorted(MUSE.glob(pattern))
             if p.name != "muse_lang.c"
         )
         literals = {s.replace('\\"', '"') for s in re.findall(r'"((?:[^"\\\n]|\\.)*)"', code)}
@@ -102,6 +104,32 @@ class LangTest(unittest.TestCase):
             for en, text in self.tables["MENU"]:
                 missing = sorted({c for c in text if ord(c) > 0x7E and ord(c) not in has})
                 self.assertEqual(missing, [], f"{px} px: {text!r}")
+
+
+class KoreanLangTest(LangTest):
+    lang = "ko"
+
+    def test_captions_fit_the_vn_band(self) -> None:
+        # The s3lcd35 caption band: two lines of 16 px Hangul across
+        # 480 px (29 columns a line, muse_ui.c's CJK page).
+        values = {"%s": GADGET_NAME, "%d": "100", "%.1f": "12.3", "%%": "%"}
+        for en, text in self.tables["MESSAGES"]:
+            shown = CONVERSION.sub(lambda m: values[m.group(0)], text)
+            self.assertLessEqual(len(shown), 58, f"{en!r}: {shown!r}")
+
+    def test_every_letter_is_in_the_fonts(self) -> None:
+        # Hangul and CJK punctuation from muse_font_cjk_16, ASCII from
+        # its unscii-16 fallback. The CJK font has no middle dot,
+        # bullet, ellipsis or dash: those would draw as boxes.
+        def glyphs(name: str) -> set[int]:
+            font = (MUSE / "fonts" / name).read_text(encoding="utf-8")
+            return {int(cp, 16) for cp in re.findall(r"/\* U\+([0-9A-F]+) ", font)}
+
+        has = glyphs("muse_font_cjk_16.c")
+        for name, entries in self.tables.items():
+            for en, text in entries:
+                missing = sorted({c for c in text if ord(c) > 0x7E and ord(c) not in has})
+                self.assertEqual(missing, [], f"{name}: {text!r}")
 
 
 class PortugueseLangTest(LangTest):

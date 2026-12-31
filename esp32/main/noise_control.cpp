@@ -2078,7 +2078,7 @@ extern "C" const char muse_device_guide_md[];
     return param;
 }
 
-#if CONFIG_MUSE_BOARD_WXM_WG1200 || CONFIG_MUSE_STACKCHAN_COMMANDS || CONFIG_MUSE_S3LCD35_SDCARD
+#if CONFIG_MUSE_BOARD_WXM_WG1200 || CONFIG_MUSE_STACKCHAN_COMMANDS || CONFIG_MUSE_S3LCD35_SDCARD || (CONFIG_MUSE_ENABLED && CONFIG_MUSE_SOUND_PLAY)
 static cJSON *int_param(const char *description) {
     cJSON *param = cJSON_CreateObject();
     cJSON_AddStringToObject(param, "type", "integer");

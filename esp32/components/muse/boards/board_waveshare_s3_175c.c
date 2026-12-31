@@ -387,6 +387,7 @@ static const muse_board_t s_board = {
     /* Side buttons: PWR (talk) above BOOT (sleep/off), on the right. */
     .talk_hint = { LV_ALIGN_CENTER, 153, -129 },    /* 40 degrees above/below 3 o'clock */
     .aux_hint = { LV_ALIGN_CENTER, 153, 129 },
+    .no_touch_wake = true,   /* dark screen wakes on PWR/BOOT only, not touch */
 #endif
     .frame_ms = 40,
     .init = init,

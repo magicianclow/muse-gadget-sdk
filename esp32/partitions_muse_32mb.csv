@@ -1,0 +1,16 @@
+# Name,    Type, SubType, Offset,   Size,    Flags
+# 32 MB flash variant of partitions_muse.csv (Waveshare AMOLED-1.75C custom
+# BLE gadget build): nvs/otadata/phy_init keep their offsets so pairing and
+# settings survive a table-only reflash; OTA slots grow 4M -> 8M each and
+# everything after them shifts up. apps/files keep their sizes, mg_queue
+# takes the rest of the 32 MB.
+nvs,       data, nvs,     0x11000,  0xC000,
+otadata,   data, ota,     0x1D000,  0x2000,
+phy_init,  data, phy,     0x1F000,  0x1000,
+ota_0,     app,  ota_0,   0x20000,  8M,
+ota_1,     app,  ota_1,   0x820000, 8M,
+prod_data, data, 0x40,    0x1020000, 0x1000,
+prod_bak,  data, 0x41,    0x1021000, 0x1000,
+apps,      data, littlefs, 0x1030000, 2M,
+files,     data, littlefs, 0x1230000, 4M,
+mg_queue,  data, 0x4D,    0x1630000, 0x9D0000,

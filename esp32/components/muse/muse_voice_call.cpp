@@ -79,12 +79,26 @@
 
 static const char *TAG = "muse_call";
 
+#if defined(CONFIG_MUSE_GADGET_BLE_AUDIO)
+/* W175 custom: BLE + realtime voice resident buffers left only ~384 KiB PSRAM
+ * free, starving avatar sync decode (466x466 output alone is 424 KiB).
+ * Halve the call backlog rings on BLE builds; they are jitter/backlog room,
+ * not steady-state needs. Saves ~352 KiB PSRAM. */
+#define CALL_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 2)      /* 3 s of held audio while a PTT call connects */
+#define HANDS_FREE_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 2) /* 2 s of mic backlog in a hands-free call */
+#define DEFER_SAMPLES (MUSE_VC_MIC_RATE * 1)          /* 1 s of reply waiting for its turn or a release */
+#else
 #define CALL_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 6)      /* 6 s of held audio while a PTT call connects */
 #define HANDS_FREE_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 2) /* 2 s of mic backlog in a hands-free call */
 #define DEFER_SAMPLES (MUSE_VC_MIC_RATE * 5)          /* 5 s of reply waiting for its turn or a release */
+#endif
 #define PTT_TAIL_MS 1000                              /* quiet after held audio that's still the turn */
 
+#if defined(CONFIG_MUSE_GADGET_BLE_AUDIO)
+#define CALL_OUT_BYTES (MUSE_VC_MIC_RATE * 2 * 2)     /* 2 s of reply (BLE PSRAM budget, above) */
+#else
 #define CALL_OUT_BYTES (MUSE_VC_MIC_RATE * 2 * 4)     /* 4 s of reply */
+#endif
 #define DEC_BYTES (MUSE_VC_LINE_MAX / 4 * 3)          /* one line's audio at 24 kHz */
 #define OUT_SAMPLES (DEC_BYTES / 3 + 2)               /* ... at 16 kHz */
 /* Room for everything one inbound frame can complete: its own body plus a line

@@ -40,7 +40,7 @@ typedef struct {
     const char *en, *text;
 } muse_lang_entry_t;
 
-#if CONFIG_MUSE_UI_LANG_VI || CONFIG_MUSE_UI_LANG_PT_BR
+#if CONFIG_MUSE_UI_LANG_VI || CONFIG_MUSE_UI_LANG_PT_BR || CONFIG_MUSE_UI_LANG_KO
 #if CONFIG_MUSE_UI_LANG_VI
 /* Short names, in sentence case like the English: they head the
  * screen. A turn's listening, thinking and speaking show no name.
@@ -526,6 +526,217 @@ static const muse_lang_entry_t MENU[] = {
     { LV_SYMBOL_POWER "  Power off", LV_SYMBOL_POWER "  Desligar" },
     { "Restart", "Reiniciar" },
 };
+#elif CONFIG_MUSE_UI_LANG_KO
+/* Korean: Hangul syllables come from the CJK caption font
+ * (muse_font_cjk_16, selected by MUSE_UI_LANG_KO), ASCII from its
+ * unscii-16 fallback. That font has no middle dot, bullet, ellipsis
+ * or dash glyphs, so the texts use "...", "-" and ":" only. The
+ * touch settings pages are not translated (they stay English). */
+static const muse_lang_entry_t STATUS[] = {
+    { "Waking up", "시작 중" },
+    { "READY", "준비 완료" },
+    { "Ready", "준비 완료" },
+    { "Listening", "듣는 중" },
+    { "Thinking", "생각 중" },
+    { "Speaking", "말하는 중" },
+    { "Working", "작업 중" },
+    { "Needs approval", "승인 필요" },
+    { "Out of credits", "크레딧 부족" },
+    { "Error", "오류" },
+    { "Goodbye", "종료 중" },
+    { "Wi-Fi off", "Wi-Fi 꺼짐" },
+    { "Set up Wi-Fi", "Wi-Fi 설정 필요" },
+    { "No Wi-Fi", "Wi-Fi 없음" },
+    { "Reconnecting", "다시 연결 중" },
+    { "Connecting", "연결 중" },
+    { "Can't reach Muse", "Muse 연결 안 됨" },
+    { "Open Muse app", "Muse 앱 열기" },
+    { "Set up Muse", "Muse 설정 필요" },
+    { "Disconnected", "연결 끊김" },
+    { "App connected", "앱 연결됨" },
+    { "USB power", "USB 전원" },
+    { "Charging %d%%", "충전 중 %d%%" },
+    { "Battery %d%%", "배터리 %d%%" },
+    { "Interrupting...", "중단 중..." },
+    { "Tap to interrupt", "탭하여 중단" },
+};
+
+static const muse_lang_entry_t MESSAGES[] = {
+    /* The voice path (muse_voice.c, muse_app.c) */
+    { "Waking up...", "시작 중..." },
+    { "Recording...", "녹음 중..." },
+    { "Recording %.1fs", "녹음 중 %.1f초" },
+    { "%s • %.1fs", "%s %.1f초" },   /* no bullet glyph in the CJK font */
+    { "Sending voice note", "음성 메모 보내는 중" },
+    { "Note sent, waiting for Muse", "전송 완료, Muse 대기 중" },
+    { "Muse has an answer", "Muse 답변 도착" },
+    { "Connecting to Muse...", "Muse 연결 중..." },
+    { "One moment...", "잠시만요..." },
+    { "ASKING MUSE...", "Muse에게 묻는 중..." },
+    { "WAITING FOR MUSE...", "Muse 대기 중..." },
+    { "CONNECTING TO MUSE...", "Muse 연결 중..." },
+    { "Hold to talk", "더 길게 눌러 주세요" },   /* a press too short to count */
+    { "Hold the screen to talk", "화면을 길게 눌러 말하기" },
+    { "Record a longer note", "더 길게 녹음해 주세요" },
+    { "Mic buffer full, release and retry", "버퍼 가득 참, 놓고 다시 시도" },
+    { "Microphone error, try again", "마이크 오류, 다시 시도" },
+    { "Input lost, press again", "입력 끊김, 다시 눌러 주세요" },
+    { "Set up Muse first", "먼저 Muse를 설정하세요" },
+    { "Not now", "나중에" },
+    { "No Wi-Fi", "Wi-Fi 없음" },
+    { "Can't reach Muse", "Muse에 연결할 수 없음" },
+    { "Didn't catch that", "잘 못 들었어요" },
+    { "Missed that. Say it again.", "잘 못 들었어요, 다시 말해 주세요" },
+    { "Audio didn't start", "오디오 시작 실패" },
+    { "Something went wrong", "문제가 생겼어요" },
+    { "Reply missed, hold to try again", "답변 놓침, 길게 눌러 재시도" },
+    { "No reply yet", "아직 답변 없음" },
+    /* Notes saved to send later */
+    { "Couldn't save the note", "메모 저장 실패" },
+    { "Saved, will try again", "저장됨, 다시 시도 예정" },
+    { "Saved, sends when online", "저장됨, 연결되면 전송" },
+    { "Sending saved note", "저장된 메모 보내는 중" },
+    { "Saved note sent", "저장된 메모 전송 완료" },
+    { "Saved for your phone", "휴대폰용으로 저장됨" },
+    { "COULDN'T SEND A SAVED NOTE", "저장된 메모 전송 실패" },
+    { "Saved note: will try again", "저장된 메모: 다시 시도 예정" },
+    { "Notes still waiting to send", "전송 대기 중인 메모 있음" },
+    { "MAY HAVE SENT - SEE MUSE APP", "전송됐을 수 있음, 앱 확인" },
+    /* A turn that failed (muse_chat_session.cpp, muse_chat_link.c) */
+    { "CAN'T REACH MUSE", "Muse 연결 실패" },
+    { "MUSE NOT SET UP", "Muse 설정 안 됨" },
+    { "LOST CONNECTION TO MUSE", "Muse 연결 끊김" },
+    { "NO REPLY FROM MUSE", "Muse 응답 없음" },
+    { "DIDN'T CATCH THAT", "잘 못 들었어요" },
+    { "MUSE STOPPED LISTENING", "Muse 듣기 중단" },
+    { "MUSE COULDN'T LISTEN", "Muse가 듣지 못함" },
+    { "MUSE DIDN'T TAKE IT", "Muse가 받지 못함" },
+    { "INTERRUPTED", "중단됨" },
+    { "CANCELLED", "취소됨" },
+    { "SETTINGS CHANGED", "설정 변경됨" },
+    { "LISTENING TURNED OFF", "듣기 꺼짐" },
+    { "REPLY INCOMPLETE", "답변 미완성" },
+    { "REPLY TOO LONG", "답변 너무 김" },
+    { "REPLY TOO LONG: SEE MUSE APP", "답변이 김, 앱에서 확인" },
+    { "REPLY BUFFER LIMIT - TRY AGAIN", "버퍼 한계, 다시 시도" },
+    { "MUSE REPLY ACCESS DENIED (403)", "Muse 접근 거부 (403)" },
+    { "MUSE REPLY AUTH REQUIRED (401)", "Muse 로그인 필요 (401)" },
+    { "CAN'T SUBSCRIBE TO MUSE", "Muse 구독 실패" },
+    { "CAN'T KEEP UP", "처리 속도 부족" },
+    { "OUT OF MEMORY", "메모리 부족" },
+    { "Device needs pairing again", "다시 페어링 필요" },
+    { "VM locked: unlock it in the app", "VM 잠김, 앱에서 잠금 해제" },
+    { "VM refused this device", "VM이 기기 거부" },
+    { "VM device auth unavailable", "VM 기기 인증 불가" },
+    { "VM failed the device-key check", "VM 기기 키 확인 실패" },
+    { "VM attestation failed", "VM 인증 실패" },
+    { "Waiting for network time", "네트워크 시간 대기 중" },
+    { "Device-side error, retrying", "기기 오류, 다시 시도 중" },
+    { "Noise handshake failed", "연결 핸드셰이크 실패" },
+    /* Buttons, power, volume */
+    { "Speaker on", "스피커 켜짐" },
+    { "Speaker off", "스피커 꺼짐" },
+    { "Hold to mute", "길게 눌러 음소거" },
+    { "Hold to unmute", "길게 눌러 음소거 해제" },
+    { "Hold to power off", "길게 눌러 전원 끄기" },
+    { "Goodbye!", "안녕히 가세요!" },
+    { "Couldn't power off", "전원 끄기 실패" },
+    { "Unplug first", "USB 분리 후 다시 시도" },
+    { "Phone setup on", "휴대폰 설정 켜짐" },
+    { "Phone setup: %s", "휴대폰 설정: %s" },
+    { "Phone setup off", "휴대폰 설정 꺼짐" },
+    { "Resetting...", "초기화 중..." },
+    { "RESETTING MUSE...", "Muse 초기화 중..." },
+    { "RESTARTING...", "다시 시작 중..." },
+    { "%s: muted", "%s: 음소거" },
+    { "Set by phone", "휴대폰에서 설정" },
+    { "Set by bench", "벤치에서 설정" },
+    /* Camera (s3lcd35_camera.c, muse_photo_note.c) */
+    { "TAKING A PHOTO", "사진 촬영 중" },
+    { "[o] TAKING A PHOTO", "[o] 사진 촬영 중" },
+    { "PHOTO TAKEN", "사진 촬영 완료" },
+    { "NO PHOTO", "사진 없음" },
+    /* Home and calls (other boards; the same words) */
+    { "Low battery", "배터리 부족" },
+    { "Battery empty, turning off", "배터리 없음, 종료 중" },
+    { "Open Muse app", "Muse 앱 열기" },
+    { "Stop the screen stream first", "먼저 화면 스트림 중지" },
+    { "Hanging up...", "통화 종료 중..." },
+    { "Hold yellow to talk", "노란 버튼 길게 눌러 말하기" },
+    { "In a call, press to hang up", "통화 중, 눌러서 종료" },
+};
+
+/* The pairing/update card (muse_ui.c), the options picker
+ * (muse_options_ui.c) and the button menu's rows. Drawn in
+ * Montserrat with the CJK font as fallback (below), so Hangul is
+ * 16 px whatever the label's size. */
+static const muse_lang_entry_t MENU[] = {
+    { "Pairing code", "페어링 코드" },
+    { "Enter on phone", "휴대폰에 입력" },
+    { "Enter it on your phone", "휴대폰에 코드를 입력하세요" },
+    { "Press", "누르기" },
+    { "Press button", "버튼 누르기" },
+    { "%s button", "%s 버튼" },
+    { "Press the %s button", "%s 버튼을 누르세요" },
+    { "Muse app", "Muse 앱" },
+    { "Pair with Muse", "Muse와 페어링" },
+    { "Confirm", "확인" },
+    { "Tap Confirm to pair", "확인을 탭해 페어링" },
+    { "Tap Confirm", "확인 탭" },
+    { "Tap Confirm to update", "확인을 탭해 업데이트" },
+    { "Press to confirm", "눌러서 확인" },
+    { "Press to confirm update", "눌러서 업데이트 확인" },
+    { "Confirm update", "업데이트 확인" },
+    { "Updating", "업데이트 중" },
+    { "Installing", "설치 중" },
+    { "Update stopped", "업데이트 중단됨" },
+    { "Nothing was installed", "설치된 것 없음" },
+    { "Don't touch it until it's done", "끝날 때까지 만지지 마세요" },
+    { "Don't remove", "분리하지 마세요" },
+    { "Don't remove power", "전원 분리 금지" },
+    { "Power", "전원" },
+    { "Let go", "놓으세요" },
+    { "Power on", "전원 켜기" },
+    { "4 s starts update mode", "4초 누르면 업데이트 모드" },
+    { "Auto-confirm on", "자동 확인 켜짐" },
+    { "Options", "선택지" },
+    { "Choose an option", "선택해 주세요" },
+    { "Answer selected", "답변 선택됨" },
+    { "Sending answer...", "답변 보내는 중..." },
+    { "Continue in the Muse app", "Muse 앱에서 계속" },
+    { "Latest reply unavailable", "최근 답변 없음" },
+    { "No reply yet", "아직 답변 없음" },
+    { "LATEST REPLY", "최근 답변" },
+    { "New reply", "새 답변" },
+    /* Button menu rows and values */
+    { "MENU", "메뉴" },
+    { "Volume", "볼륨" },
+    { "Speaker", "스피커" },
+    { "Brightness", "밝기" },
+    { "Mic gain", "마이크 감도" },
+    { "Auto-sleep", "자동 절전" },
+    { "Text size", "글자 크기" },
+    { "Phone setup", "휴대폰 설정" },
+    { "Status", "상태" },
+    { "Battery", "배터리" },
+    { "Reset pairing", "페어링 초기화" },
+    { "Screen off", "화면 끄기" },
+    { "Power off", "전원 끄기" },
+    { "Close menu", "메뉴 닫기" },
+    { "Change", "변경" },
+    { "Toggle", "전환" },
+    { "Open", "열기" },
+    { "Select", "선택" },
+    { "Close", "닫기" },
+    { "Back", "뒤로" },
+    { "Reset", "초기화" },
+    { "Cancel", "취소" },
+    { "On", "켜짐" },
+    { "Off", "꺼짐" },
+    { "Connected", "연결됨" },
+    { "Connecting", "연결 중" },
+    { "Error", "오류" },
+};
 #endif /* language tables */
 
 static const char *lookup(const muse_lang_entry_t *t, size_t n, const char *en)
@@ -553,6 +764,53 @@ const char *muse_lang_menu(const char *en)
     return lookup(MENU, sizeof(MENU) / sizeof(MENU[0]), en);
 }
 
+#if CONFIG_MUSE_UI_LANG_KO
+/* Montserrat has no Hangul: a copy of each size falls back to the
+ * 16 px CJK caption font, so Korean in a Montserrat label (the
+ * pairing card, the menu) draws at 16 px on that label's line. */
+#if CONFIG_MUSE_CJK_FONT_NOTO
+LV_FONT_DECLARE(muse_font_cjk_noto_16)
+#define KO_CJK_FONT muse_font_cjk_noto_16
+#elif CONFIG_MUSE_CJK_FONT_NOTO_KR
+LV_FONT_DECLARE(muse_font_cjk_noto_kr_16)
+#define KO_CJK_FONT muse_font_cjk_noto_kr_16
+#elif CONFIG_MUSE_CJK_FONT_NOTO_TC
+LV_FONT_DECLARE(muse_font_cjk_noto_tc_16)
+#define KO_CJK_FONT muse_font_cjk_noto_tc_16
+#elif CONFIG_MUSE_CJK_FONT_24
+LV_FONT_DECLARE(muse_font_cjk_24)
+#define KO_CJK_FONT muse_font_cjk_24
+#else
+LV_FONT_DECLARE(muse_font_cjk_16)
+#define KO_CJK_FONT muse_font_cjk_16
+#endif
+
+const lv_font_t *muse_lang_montserrat(const lv_font_t *font)
+{
+    static const lv_font_t *const BASES[] = {
+#if LV_FONT_MONTSERRAT_12
+        &lv_font_montserrat_12,
+#endif
+        &lv_font_montserrat_14,
+#if LV_FONT_MONTSERRAT_16
+        &lv_font_montserrat_16,
+#endif
+        &lv_font_montserrat_20,
+        &lv_font_montserrat_28,
+    };
+    static lv_font_t copies[sizeof(BASES) / sizeof(BASES[0])];
+    for (size_t i = 0; i < sizeof(BASES) / sizeof(BASES[0]); i++) {
+        if (font == BASES[i]) {
+            if (!copies[i].get_glyph_dsc) {
+                copies[i] = *font;
+                copies[i].fallback = &KO_CJK_FONT;
+            }
+            return &copies[i];
+        }
+    }
+    return font;
+}
+#else
 /* LVGL's Montserrat has ASCII and its symbols; fonts/muse_font_vi_<px>.c has
  * Montserrat's Vietnamese letters at the same size and baseline, and
  * fonts/muse_font_pt_<px>.c its Portuguese ones (with 16 px for the touch
@@ -600,6 +858,7 @@ const lv_font_t *muse_lang_montserrat(const lv_font_t *font)
     }
     return font;
 }
+#endif /* CONFIG_MUSE_UI_LANG_KO */
 #else
 const char *muse_lang_status(const char *en)
 {
@@ -632,6 +891,9 @@ LV_FONT_DECLARE(muse_font_latin_16)
 #if CONFIG_MUSE_CJK_FONT_NOTO
 LV_FONT_DECLARE(muse_font_cjk_noto_16)
 #define LABEL_CJK_FONT muse_font_cjk_noto_16
+#elif CONFIG_MUSE_CJK_FONT_NOTO_KR
+LV_FONT_DECLARE(muse_font_cjk_noto_kr_16)
+#define LABEL_CJK_FONT muse_font_cjk_noto_kr_16
 #elif CONFIG_MUSE_CJK_FONT_NOTO_TC
 LV_FONT_DECLARE(muse_font_cjk_noto_tc_16)
 #define LABEL_CJK_FONT muse_font_cjk_noto_tc_16

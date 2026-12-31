@@ -9,6 +9,7 @@
  * limitations under the License.
  */
 #pragma once
+#include "sdkconfig.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -25,8 +26,19 @@ typedef struct {
 } avatar_webp_result_t;
 
 /* Internal avatar allocation reserve, shared by admission and the ESP-IDF
- * allocator's checks. Not a new setting or an increase to the peak cap. */
+ * allocator's checks. Not a new setting or an increase to the peak cap.
+ * BLE-audio builds (W175) keep far less PSRAM free at idle (~1.3 MB with
+ * Wi-Fi + BLE + avatar animations resident), so a 1 MiB reserve leaves a
+ * decode budget under the 466x466 RGB565 output alone (424 KiB) and every
+ * sync fails no_memory. With realtime voice also resident free PSRAM fell to ~384 KiB;
+ * call backlog rings are shrunk on BLE builds and the reserve drops to
+ * 96 KiB there. Sync still only runs
+ * while idle (busy() in avatar_sync.c) and the peak cap is unchanged. */
+#if defined(CONFIG_MUSE_GADGET_BLE_AUDIO)
+#define AVATAR_WEBP_RESERVE_BYTES (32u * 1024u)
+#else
 #define AVATAR_WEBP_RESERVE_BYTES (1024u * 1024u)
+#endif
 
 /* One decoder at a time. Live outputs continue to count against the budget.
  * Large allocations use PSRAM exclusively on ESP-IDF. */

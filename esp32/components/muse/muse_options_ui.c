@@ -17,6 +17,7 @@
 #include "muse_theme_lvgl.h"
 #include "muse_options_ui.h"
 #include "muse_options.h"
+#include "muse_lang.h"
 #include "muse_state.h"
 #include <stdint.h>
 #include <math.h>
@@ -115,7 +116,7 @@ void muse_options_ui_start(int width, int height, bool round, const lv_font_t *f
     lv_obj_set_style_border_width(s_open, 0, 0);
     /* A percent-width child in a content-width button creates a sizing cycle
      * and collapses the control to a small blank square on the device. */
-    lv_obj_t *open_label = label(s_open, "Options");
+    lv_obj_t *open_label = label(s_open, muse_lang_menu("Options"));
     lv_obj_set_width(open_label, LV_SIZE_CONTENT);
     lv_obj_add_flag(s_open, LV_OBJ_FLAG_HIDDEN);
 
@@ -172,7 +173,7 @@ void muse_options_ui_tick(bool available)
         s_seen_revision = s_view->revision;
         lv_obj_clean(s_panel);
         if (have) {
-            lv_obj_t *question = label(s_panel, s_view->question[0] ? s_view->question : "Choose an option");
+            lv_obj_t *question = label(s_panel, s_view->question[0] ? s_view->question : muse_lang_menu("Choose an option"));
             lv_obj_set_style_text_line_space(question, 4, 0);
             for (int i = 0; i < s_view->count; ++i) {
                 lv_obj_t *button = lv_button_create(s_panel);
@@ -190,9 +191,9 @@ void muse_options_ui_tick(bool available)
             }
             const char *status = s_view->detail;
             if (!status[0]) {
-                status = s_view->status == MUSE_OPTIONS_SELECTED ? "Answer selected"
-                         : s_view->status == MUSE_OPTIONS_QUEUED || s_view->status == MUSE_OPTIONS_SENDING ? "Sending answer..."
-                         : s_view->status == MUSE_OPTIONS_READY ? "" : "Continue in the Muse app";
+                status = s_view->status == MUSE_OPTIONS_SELECTED ? muse_lang_menu("Answer selected")
+                         : s_view->status == MUSE_OPTIONS_QUEUED || s_view->status == MUSE_OPTIONS_SENDING ? muse_lang_menu("Sending answer...")
+                         : s_view->status == MUSE_OPTIONS_READY ? "" : muse_lang_menu("Continue in the Muse app");
             }
             if (status[0]) label(s_panel, status);
             lv_obj_scroll_to_y(s_panel, 0, LV_ANIM_OFF);

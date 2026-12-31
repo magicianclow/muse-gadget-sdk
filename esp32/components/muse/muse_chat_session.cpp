@@ -4928,6 +4928,14 @@ static void chat_task(void *arg)
         if (s_turn.phase == P_WAIT_REPLY) {
             start_tts();
             decode();
+            if (reads_held()) {
+                /* MP3 buffer full, playback draining at speaking pace:
+                 * poll_socket() returns at once and decode() can make no
+                 * room, so without a sleep this task loops at 500 Hz for
+                 * the whole of a long reply and starves the UI task --
+                 * the screen froze on the last caption. */
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
         }
         if (!s_connected) {
             continue;

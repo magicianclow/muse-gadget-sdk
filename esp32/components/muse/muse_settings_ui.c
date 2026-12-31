@@ -2797,8 +2797,12 @@ static void build_chat_page(lv_obj_t *tile)
 
 /* ---------- History (recent replies, newest first) ---------- */
 
-#if CONFIG_MUSE_CJK_FONT
+#if CONFIG_MUSE_CJK_FONT_NOTO_KR
+LV_FONT_DECLARE(muse_font_cjk_noto_kr_16)
+#define HISTORY_CJK_FONT muse_font_cjk_noto_kr_16
+#elif CONFIG_MUSE_CJK_FONT
 LV_FONT_DECLARE(muse_font_cjk_16)
+#define HISTORY_CJK_FONT muse_font_cjk_16
 #endif
 /* History text is replies, so it needs the caption font's CJK fallback,
  * not the settings Montserrat (Korean shows as boxes there). */
@@ -2808,7 +2812,7 @@ static const lv_font_t *history_font(void)
     static lv_font_t font;
     if (!font.get_glyph_dsc) {
         font = lv_font_unscii_16;
-        font.fallback = &muse_font_cjk_16;
+        font.fallback = &HISTORY_CJK_FONT;
     }
     return &font;
 #else

@@ -130,9 +130,17 @@ void muse_photo_note_wait(void)
 const char *muse_photo_note_label(void)
 {
     switch (atomic_load(&s_state)) {
+#if CONFIG_MUSE_UI_LANG_KO
+    /* Korean directly: the label rides inside "%s" and "%s ... %.1fs"
+     * captions, where muse_lang_message() never sees it alone. */
+    case PHOTO_TAKING: return "사진 촬영 중";
+    case PHOTO_TAKEN: return "사진 촬영 완료";
+    case PHOTO_FAILED: return "사진 없음";
+#else
     case PHOTO_TAKING: return "TAKING A PHOTO";
     case PHOTO_TAKEN: return "PHOTO TAKEN";
     case PHOTO_FAILED: return "NO PHOTO";
+#endif
     default: return NULL;
     }
 }

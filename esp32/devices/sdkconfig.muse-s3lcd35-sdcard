@@ -11,7 +11,7 @@ CONFIG_FATFS_SECTOR_512=y
 # internal-RAM block (half-buffer chunk = size/2 rounded down to a frame
 # divisor: 8192 -> 4000-byte chunks, 8000-byte block). 12288 needs a
 # 12000-byte block, which no longer fits the largest free internal block
-# (~10752 with the avatar pack resident, even after the capture-time
+# (~10752 with avatar clips resident, even after the capture-time
 # avatar yield + SD unmount): STREAMON fails with "no mem for CAM DVP
 # DMA receive buffer". 8192 is the value capture worked with before SD.
 CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE=8192
@@ -25,3 +25,14 @@ CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y
 # LVGL software-draw threads: 2 units x 8192 internal by default.
 # 5120 matches other boards' overlays and frees 6 KB internal.
 CONFIG_LV_DRAW_THREAD_STACK_SIZE=5120
+# The screen's own text in Korean (state label, firmware captions,
+# pairing card, options picker; settings pages stay English). Selects
+# the CJK caption font, which sdkconfig.muse-cjk already turns on.
+CONFIG_MUSE_UI_LANG_KO=y
+# Caption/label Korean in Noto Sans KR subset (KS X 1001 2350 syllables)
+# instead of the ~1.2 MB Unifont bitmap: bin shrinks ~1 MiB, which on
+# this PSRAM-XIP build is ~1 MiB more PSRAM heap. Syllables outside
+# KS X 1001 and hanja render as boxes (no Unifont fallback kept).
+CONFIG_MUSE_CJK_FONT_NOTO_KR=y
+# History page: swipe right from the face for the recent-reply ring.
+CONFIG_MUSE_HISTORY_PAGE=y

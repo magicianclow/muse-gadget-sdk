@@ -31,6 +31,7 @@ typedef enum {
     MG_POLICY_AUTO,        /* BLE when an mg client takes push-to-talk, else Wi-Fi */
     MG_POLICY_BLE_ONLY,    /* never Wi-Fi: BLE, else the offline queue, else nothing */
     MG_POLICY_WIFI_ONLY,   /* always the existing Wi-Fi path, as without BLE audio */
+    MG_POLICY_WIFI_FIRST,  /* Wi-Fi when it can take a turn now, else BLE/held/queue */
 } mg_policy_t;
 
 typedef enum {

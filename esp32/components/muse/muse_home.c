@@ -941,6 +941,10 @@ void muse_home_build(lv_obj_t *face, const muse_home_geom_t *g)
     lv_obj_set_style_text_font(s_time, type->time, 0);
     lv_obj_set_style_text_color(s_time, lv_color_hex(COLOR_TEXT), 0);
     lv_label_set_text(s_time, "");
+    /* No transform scale on the clock: scaling makes LVGL allocate a
+     * layer buffer (316x50) for every redraw, which failed under PSRAM
+     * pressure and left the time drawn then erased. Montserrat 48 plain
+     * is the largest built-in and renders in the normal band path. */
     lv_obj_align(s_time, LV_ALIGN_TOP_MID, 0, g->time_top - muse_type_ink_top(type->time, '0'));
 
     int line_top = g->date_top - muse_type_ink_top(type->date, 'H');
@@ -1216,7 +1220,24 @@ static void fit_label(lv_obj_t *l, const char *text, int caps_top)
     }
 #if CONFIG_MUSE_CJK_FONT
     if (muse_text_has_cjk(text)) {
-        f = muse_lang_label_font(text, f);
+        /* Mixed label (e.g. the Korean date): keep the large plain font
+         * for ASCII and take CJK glyphs from the label CJK font as a
+         * fallback, instead of shrinking the whole line to 16 px. */
+        static lv_font_t mixed_fb;
+        static const lv_font_t *mixed_base;
+        if (mixed_base != f) {
+            mixed_fb = *f;
+#if CONFIG_MUSE_HOME_CJK24
+            /* Weekday glyph at 24 px, balanced with the 36 px digits
+             * (cap height about 25 px), not the 16 px caption fallback. */
+            LV_FONT_DECLARE(muse_font_weekday_24)
+            mixed_fb.fallback = &muse_font_weekday_24;
+#else
+            mixed_fb.fallback = muse_lang_label_font(text, f);
+#endif
+            mixed_base = f;
+        }
+        f = &mixed_fb;
     }
 #endif
     if (lv_obj_get_style_text_font(l, 0) != f) {
@@ -1303,10 +1324,11 @@ void muse_home_tick(const muse_home_state_t *st)
         color = COLOR_TEXT;
     } else {
         if (synced) {
-            strftime(date, sizeof(date), "%a %b %e", &tm);
-            /* "%e" pads single days with a space: "Oct  8" -> "Oct 8". */
-            char *dbl = strstr(date, "  ");
-            if (dbl) memmove(dbl, dbl + 1, strlen(dbl));
+            /* Korean date: 2026-12-30(수) */
+            static const char *const dow[] = {"일", "월", "화", "수", "목", "금", "토"};
+            snprintf(date, sizeof(date), "%04d-%02d-%02d(%s)",
+                     tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                     dow[tm.tm_wday % 7]);
         }
         line = date;
     }

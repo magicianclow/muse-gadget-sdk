@@ -51,6 +51,8 @@ static const char *TAG = "mg.voice";
 #define POLICY MG_POLICY_BLE_ONLY   /* standalone: there's no Wi-Fi path */
 #elif CONFIG_MUSE_GADGET_BLE_ROUTE_WIFI_ONLY
 #define POLICY MG_POLICY_WIFI_ONLY
+#elif CONFIG_MUSE_GADGET_BLE_ROUTE_WIFI_FIRST
+#define POLICY MG_POLICY_WIFI_FIRST
 #else
 #define POLICY MG_POLICY_AUTO
 #endif
